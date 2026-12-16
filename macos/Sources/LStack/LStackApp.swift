@@ -93,7 +93,7 @@ struct MenuBarLabel: View {
     var body: some View {
         let status = store.menuBarStatus
         HStack(spacing: 3) {
-            Image(systemName: status.symbol)
+            Image(nsImage: MenuBarIcon.image(symbol: status.symbol, badge: status.needsAttention))
             if store.connected, store.runningTopLevel > 0 {
                 Text("\(store.runningTopLevel)").monospacedDigit()
             }

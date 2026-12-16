@@ -8,6 +8,7 @@ final class MenuBarStatusTests: XCTestCase {
         let status = MenuBarStatus(connected: true, localName: "MacBook", services: services, machines: machines)
 
         XCTAssertEqual(status.symbol, "square.stack.3d.up.fill")
+        XCTAssertFalse(status.needsAttention)
         XCTAssertEqual(status.summary, """
         LStack: all services running
         2 of 2 services running
@@ -23,7 +24,7 @@ final class MenuBarStatusTests: XCTestCase {
                 Machine(name: "Studio", status: "online", services: [service(status: state)])
             ])
             for status in [local, remote] {
-                XCTAssertEqual(status.symbol, warns ? "exclamationmark.triangle.fill" : "square.stack.3d.up.fill", state)
+                XCTAssertEqual(status.needsAttention, warns, state)
             }
             XCTAssertTrue(local.summary.contains("This Mac: 1 of 2 running"), state)
             XCTAssertTrue(remote.summary.contains("Studio: 0 of 1 running"), state)
@@ -33,11 +34,11 @@ final class MenuBarStatusTests: XCTestCase {
 
     func testStoppedServicesThatShouldRunWarn() throws {
         let stopped = try MenuBarStatus(connected: true, localName: "MacBook", services: [service(status: "stopped", autostart: true)], machines: [])
-        XCTAssertEqual(stopped.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(stopped.needsAttention)
         XCTAssertTrue(stopped.summary.contains("• service on MacBook: not running (starts at boot)"))
 
         let unhealthy = try MenuBarStatus(connected: true, localName: nil, services: [service(health: "unhealthy")], machines: [])
-        XCTAssertEqual(unhealthy.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(unhealthy.needsAttention)
         XCTAssertTrue(unhealthy.summary.contains("• service on This Mac: unhealthy"))
     }
 
@@ -47,6 +48,7 @@ final class MenuBarStatusTests: XCTestCase {
             Machine(name: "Studio", status: "online", services: services)
         ])
         XCTAssertEqual(status.symbol, "square.stack.3d.up.fill")
+        XCTAssertFalse(status.needsAttention)
         XCTAssertTrue(status.summary.hasPrefix("LStack: nothing needs attention\n1 of 2 services running"))
         XCTAssertFalse(status.summary.contains("Needs attention"))
     }
@@ -57,7 +59,7 @@ final class MenuBarStatusTests: XCTestCase {
             let machines = [Machine(name: "Studio", status: state, services: cached)]
             let status = try MenuBarStatus(connected: true, localName: nil, services: [service()], machines: machines)
 
-            XCTAssertEqual(status.symbol, "exclamationmark.triangle.fill", state)
+            XCTAssertTrue(status.needsAttention, state)
             XCTAssertTrue(status.summary.contains("1 of 1 services running on reporting Macs"), state)
             XCTAssertTrue(status.summary.contains("Studio: \(state); service status unavailable"), state)
             XCTAssertFalse(status.summary.contains("Studio: 1 of 2"), state)
@@ -68,7 +70,7 @@ final class MenuBarStatusTests: XCTestCase {
         let machines = [Machine(name: "Studio", status: "online")]
         let status = MenuBarStatus(connected: true, localName: nil, services: [], machines: machines)
 
-        XCTAssertEqual(status.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(status.needsAttention)
         XCTAssertTrue(status.summary.contains("0 of 0 services running on reporting Macs"))
         XCTAssertTrue(status.summary.contains("Studio: waiting for service status"))
         XCTAssertFalse(status.summary.contains("Studio: 0 of 0"))
@@ -80,6 +82,7 @@ final class MenuBarStatusTests: XCTestCase {
         ])
 
         XCTAssertEqual(status.symbol, "square.stack.3d.up.fill")
+        XCTAssertFalse(status.needsAttention)
         XCTAssertTrue(status.summary.contains("LStack: no services"))
         XCTAssertTrue(status.summary.contains("Studio: 0 of 0 running"))
         XCTAssertFalse(status.summary.contains("on reporting Macs"))
@@ -97,17 +100,18 @@ final class MenuBarStatusTests: XCTestCase {
     func testRecoveryClearsWarningAndRestoresFullTotals() throws {
         var machine = Machine(name: "Studio", status: "offline")
         let unavailable = MenuBarStatus(connected: true, localName: nil, services: [], machines: [machine])
-        XCTAssertEqual(unavailable.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(unavailable.needsAttention)
 
         machine.status = "online"
         machine.services = try [service(status: "crashed")]
         let failed = MenuBarStatus(connected: true, localName: nil, services: [], machines: [machine])
-        XCTAssertEqual(failed.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(failed.needsAttention)
         XCTAssertTrue(failed.summary.contains("Studio: 0 of 1 running"))
 
         machine.services = try [service()]
         let recovered = MenuBarStatus(connected: true, localName: nil, services: [], machines: [machine])
         XCTAssertEqual(recovered.symbol, "square.stack.3d.up.fill")
+        XCTAssertFalse(recovered.needsAttention)
         XCTAssertTrue(recovered.summary.contains("1 of 1 services running"))
         XCTAssertFalse(recovered.summary.contains("on reporting Macs"))
     }

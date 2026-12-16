@@ -555,6 +555,8 @@ final class AppStore {
         setup = await Helper.status()
         if let d = setup?.daemon, d.running, d.stale == true, !holdingForDiskAccess {
             daemonOutdated = d.staleReason ?? "LStack was updated after the background service started"
+        } else if let d = setup?.daemon, d.running, d.replaced == true, updater.manualDaemon, !holdingForDiskAccess {
+            daemonOutdated = "LStack was updated\(d.version.map { " but the background service is still on v\($0)" } ?? " after the background service started")"
         } else {
             daemonOutdated = nil
         }
@@ -577,16 +579,49 @@ final class AppStore {
         await refreshSetup()
     }
 
-    /// Ask (once per launch) whether to restart an out-of-date daemon. "Later" leaves a banner in the menu.
+    /// The running daemon isn't the one this app ships (older version, or its binary was replaced by an update).
+    var daemonNeedsUpdate: Bool {
+        guard let s = setup, s.daemon.running else { return false }
+        return s.daemon.stale == true || s.daemon.replaced == true || (s.daemon.version.map { $0 != s.version } ?? false)
+    }
+
+    /// Daemons from 0.9.7 on switch to a new binary in place (exec) and keep their scripts running;
+    /// older ones can only restart, which restarts the scripts too.
+    var daemonKeepsScripts: Bool {
+        guard let v = setup?.daemon.version else { return false }
+        return !UpdateRelease.isNewer("0.9.7", than: v)
+    }
+
+    func updateDaemon() {
+        Task {
+            let old = setup?.daemon.version
+            let kept = await upgradeDaemonNow()
+            flash("Updated the background service\(old.map { " from v\($0)" } ?? "") — " + (kept ? "scripts kept running" : "scripts were restarted"))
+        }
+    }
+
+    /// `lstack daemon upgrade`: in place when the daemon supports it, otherwise a restart. Returns whether scripts kept running.
+    @discardableResult
+    private func upgradeDaemonNow() async -> Bool {
+        restartingDaemon = true
+        let r = await Helper.run(["daemon", "upgrade"])
+        restartingDaemon = false
+        if r.status != 0 { flash(r.output.isEmpty ? "Couldn't update the background service" : r.output.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        await refreshSetup()
+        return r.status == 0 && r.output.contains("kept running")
+    }
+
+    /// Ask (once per launch) whether to update an out-of-date daemon. "Later" leaves a banner in the menu.
     private func offerDaemonRestart() {
-        guard let why = daemonOutdated else { return }
+        guard let why = daemonOutdated, !updater.manualDaemon else { return }
         let alert = NSAlert()
-        alert.messageText = "Restart the LStack background service?"
-        alert.informativeText = "\(why.prefix(1).uppercased() + why.dropFirst()), so new features and process info may not work until it restarts.\n\nScripts LStack started will stop and autostart ones start again. Containers keep running."
-        alert.addButton(withTitle: "Restart Now")
+        alert.messageText = "Update the LStack background service?"
+        alert.informativeText = "\(why.prefix(1).uppercased() + why.dropFirst()), so new features and process info may not work until it's updated.\n\n"
+            + (daemonKeepsScripts ? "Scripts and containers keep running." : "This version has to restart: scripts LStack started stop and start again. Containers keep running.")
+        alert.addButton(withTitle: "Update Now")
         alert.addButton(withTitle: "Later")
         bringToFront()
-        if alert.runModal() == .alertFirstButtonReturn { restartDaemon() }
+        if alert.runModal() == .alertFirstButtonReturn { updateDaemon() }
     }
 
     /// Called once at launch. Returns true if the setup window should be shown.
@@ -612,13 +647,14 @@ final class AppStore {
     }
 
     /// After an app update the old daemon keeps running from a binary that's gone, and macOS no longer
-    /// gives it (or the scripts it starts) LStack's Full Disk Access. Restart it without asking; the new
-    /// daemon starts the scripts that were running again and leaves containers alone.
+    /// gives it (or the scripts it starts) LStack's Full Disk Access. Update it without asking (unless the
+    /// user chose to do that by hand): 0.9.7+ daemons switch in place and keep their scripts running; older
+    /// ones restart, and the new daemon starts the scripts that were running again. Containers are left alone.
     private func restartReplacedDaemon() async -> Bool {
-        guard let d = setup?.daemon, d.running, d.replaced == true else { return false }
+        guard let d = setup?.daemon, d.running, d.replaced == true, !updater.manualDaemon else { return false }
         let old = d.version
-        await restartDaemonNow()
-        flash("Updated the background service\(old.map { " from v\($0)" } ?? "") — scripts were restarted")
+        let kept = await upgradeDaemonNow()
+        flash("Updated the background service\(old.map { " from v\($0)" } ?? "") — " + (kept ? "scripts kept running" : "scripts were restarted"))
         return true
     }
 

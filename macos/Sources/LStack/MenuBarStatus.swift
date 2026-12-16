@@ -1,11 +1,15 @@
+import AppKit
+
 struct MenuBarStatus {
     let symbol: String
+    /// Show the warning badge on the menu bar icon.
+    let needsAttention: Bool
     let summary: String
 
     /// Why a service needs a look, or nil. A stopped service you didn't mark to start at boot is fine.
     static func problem(_ s: ServiceState) -> String? {
         if s.isFailed { return s.status }
-        if s.isRunning && s.health == "unhealthy" { return "unhealthy" }
+        if s.isRunning && s.health == "unhealthy" { return s.healthReason.map { "unhealthy (\($0))" } ?? "unhealthy" }
         if s.autostart && !s.isRunning && !s.isTransitioning && !s.isStartPending && !s.isRestarting { return "not running (starts at boot)" }
         return nil
     }
@@ -13,6 +17,7 @@ struct MenuBarStatus {
     init(connected: Bool, localName: String?, services: [ServiceState], machines: [Machine]) {
         guard connected else {
             symbol = "square.stack.3d.up.slash"
+            needsAttention = false
             summary = "LStack: daemon offline\nMonitoring status unavailable"
             return
         }
@@ -43,7 +48,8 @@ struct MenuBarStatus {
         }
 
         let needsAttention = unavailable || !problems.isEmpty
-        symbol = needsAttention ? "exclamationmark.triangle.fill" : "square.stack.3d.up.fill"
+        self.needsAttention = needsAttention
+        symbol = "square.stack.3d.up.fill"
         let headline = needsAttention ? "attention needed"
             : total == 0 ? "no services"
             : running == total ? "all services running"
@@ -55,5 +61,42 @@ struct MenuBarStatus {
             if problems.count > 5 { out.append("• and \(problems.count - 5) more") }
         }
         summary = out.joined(separator: "\n")
+    }
+}
+
+/// The menu bar icon: the LStack symbol, with a small warning triangle cut into its corner when something
+/// needs attention. A template image, so it follows the menu bar's light/dark appearance.
+enum MenuBarIcon {
+    @MainActor private static var cache: [String: NSImage] = [:]
+
+    @MainActor
+    static func image(symbol: String, badge: Bool) -> NSImage {
+        let key = "\(symbol)|\(badge)"
+        if let img = cache[key] { return img }
+        let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        guard let base = NSImage(systemSymbolName: symbol, accessibilityDescription: "LStack")?.withSymbolConfiguration(cfg) else {
+            return NSImage()
+        }
+        guard badge, let tri = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .bold)) else {
+            base.isTemplate = true
+            cache[key] = base
+            return base
+        }
+        let size = NSSize(width: base.size.width + 3, height: base.size.height + 1)
+        let img = NSImage(size: size, flipped: false) { rect in
+            base.draw(in: NSRect(x: 0, y: 1, width: base.size.width, height: base.size.height))
+            let t = NSRect(x: rect.maxX - tri.size.width, y: 0, width: tri.size.width, height: tri.size.height)
+            // Clear a margin around the badge so it reads as separate from the stack.
+            NSGraphicsContext.current?.compositingOperation = .destinationOut
+            NSBezierPath(ovalIn: t.insetBy(dx: -2, dy: -2)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+            tri.draw(in: t)
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = "LStack — needs attention"
+        cache[key] = img
+        return img
     }
 }

@@ -74,6 +74,7 @@ final class Updater {
 
     static let repo = "jhicken/localstack"
     static let autoInstallKey = "updates.autoInstall"
+    static let manualDaemonKey = "updates.manualDaemon"
     private static let dismissedKey = "updates.dismissed"
     private static let interval: Duration = .seconds(6 * 3600)
     /// The certificate releases are signed with (see macos/signing.sh).
@@ -89,6 +90,11 @@ final class Updater {
     }
     var autoInstall: Bool = UserDefaults.standard.object(forKey: autoInstallKey) as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoInstall, forKey: Self.autoInstallKey) }
+    }
+    /// Leave the background service on its old version after an app update until the user updates it
+    /// (Settings → Background service, or the menu banner).
+    var manualDaemon: Bool = UserDefaults.standard.bool(forKey: manualDaemonKey) {
+        didSet { UserDefaults.standard.set(manualDaemon, forKey: Self.manualDaemonKey) }
     }
 
     let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"

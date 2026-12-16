@@ -197,8 +197,8 @@ struct PopoverView: View {
     @ViewBuilder private var daemonBanner: some View {
         if let why = store.daemonOutdated {
             Banner(icon: "arrow.triangle.2.circlepath", tint: .orange,
-                   text: store.restartingDaemon ? "Restarting the background service…" : "\(why.prefix(1).uppercased() + why.dropFirst()). Restart it to finish updating.",
-                   action: "Restart", perform: store.restartDaemon,
+                   text: store.restartingDaemon ? "Updating the background service…" : "\(why.prefix(1).uppercased() + why.dropFirst()). Update it to finish updating" + (store.daemonKeepsScripts ? " (scripts keep running)." : " (scripts restart)."),
+                   action: "Update", perform: store.updateDaemon,
                    dismiss: { store.daemonOutdated = nil })
         }
     }
@@ -452,7 +452,7 @@ struct MachineHeader: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(name): \(status)\(help.map { " · \($0)" } ?? "") — click to \(collapsed ? "expand" : "collapse")")
+            .help("\(name): \(colorReason)\(help.map { " · \($0)" } ?? "") — click to \(collapsed ? "expand" : "collapse")")
             if let toggleInfo, let chip = loadSummary {
                 Button(action: toggleInfo) {
                     HStack(spacing: 4) {
@@ -491,6 +491,22 @@ struct MachineHeader: View {
         }
         if busy > 0 { parts.append("\(busy) busy") }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// What the dot's color means, for the tooltip.
+    var colorReason: String {
+        switch status {
+        case "online":
+            let problems = (services ?? []).compactMap { s in MenuBarStatus.problem(s).map { "\(s.name): \($0)" } }
+            if problems.isEmpty { return "connected, nothing needs attention" }
+            let shown = problems.prefix(3).joined(separator: "; ")
+            return "orange, needs attention — \(shown)\(problems.count > 3 ? "; and \(problems.count - 3) more" : "")"
+        case "connecting": return "yellow, connecting (trying to reach this Mac)"
+        case "unauthorized": return "red, this Mac rejected the pairing; pair it again"
+        case "repair": return "orange, the pairing needs repair"
+        case "offline": return "gray, offline (can't reach this Mac)"
+        default: return status
+        }
     }
 
     var color: Color {

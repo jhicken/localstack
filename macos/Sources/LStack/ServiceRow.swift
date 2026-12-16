@@ -53,6 +53,7 @@ struct ServiceRow: View {
                         .padding(1.5)
                         .background(Circle().fill(.background))
                         .offset(x: 4, y: 4)
+                        .help(statusHelp)
                 }
             VStack(alignment: .leading, spacing: 2) {
                 // Badges shrink to icons when the full line doesn't fit, so the name stays visible
@@ -177,9 +178,26 @@ struct ServiceRow: View {
     @ViewBuilder private var healthIcon: some View {
         switch service.health {
         case "healthy": Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(.green).help("Healthy")
-        case "unhealthy": Image(systemName: "heart.slash.fill").font(.system(size: 9)).foregroundStyle(.red).help("Unhealthy")
+        case "unhealthy": Image(systemName: "heart.slash.fill").font(.system(size: 9)).foregroundStyle(.red).help(service.healthReason.map { "Unhealthy: \($0)" } ?? "Unhealthy")
         case "unknown": Image(systemName: "heart").font(.system(size: 9)).foregroundStyle(.orange).help("Checking…")
         default: EmptyView()
+        }
+    }
+
+    /// Tooltip for the status dot: what its color means right now.
+    private var statusHelp: String {
+        if service.isRestarting {
+            let when = service.restartAt.map { max(0, Int(($0 / 1000 - Date().timeIntervalSince1970).rounded())) }
+            return "Orange: crashed\(service.exitCode.map { " (exit \($0))" } ?? ""), restarting\(when.map { " in \($0)s" } ?? "") — attempt \(service.restarts) of \(service.config.maxRestarts ?? 10)"
+        }
+        if service.isStartPending { return "Orange: waiting for its start delay before starting" }
+        switch service.status {
+        case "running": return service.health == "unhealthy" ? "Green: running, but its health check fails" : "Green: running"
+        case "starting": return "Orange: starting"
+        case "stopping": return "Orange: stopping"
+        case "crashed": return "Red: crashed\(service.exitCode.map { " (exit \($0))" } ?? "")\(service.lastError.map { " — \($0)" } ?? "")"
+        case "errored": return "Red: couldn't start\(service.lastError.map { " — \($0)" } ?? "")"
+        default: return service.autostart ? "Gray: stopped (set to start at boot)" : "Gray: stopped"
         }
     }
 

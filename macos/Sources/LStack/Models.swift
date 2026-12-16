@@ -479,6 +479,8 @@ struct ServiceState: Codable, Identifiable, Hashable {
     let tags: [String]
     let status: String
     let health: String
+    /// Why it's unhealthy, while `health` is "unhealthy".
+    var healthReason: String?
     let pid: Int?
     let startedAt: Double?
     let exitCode: Int?

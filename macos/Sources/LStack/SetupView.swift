@@ -187,10 +187,16 @@ struct SetupView: View {
     private var daemonRow: some View {
         let d = store.setup?.daemon
         let running = d?.running ?? store.connected
-        let detail = running
+        let needs = !onboarding && store.daemonNeedsUpdate
+        var detail = running
             ? "Running · pid \(d?.pid.map(String.init) ?? "—") · port \(d?.port.map(String.init) ?? "—") · v\(d?.version ?? store.setup?.version ?? "?")"
             : "Not running. It supervises your services and keeps their metrics & logs."
-        return SetupRow(icon: "gearshape.2.fill", tint: running ? .green : .secondary, title: "Daemon", detail: detail) {
+        if needs {
+            detail += "\nLStack is v\(store.setup?.version ?? store.updater.current): "
+                + (d?.staleReason ?? (d?.replaced == true ? "the app was updated after the daemon started" : "the daemon is on another version"))
+                + (store.daemonKeepsScripts ? ". Updating keeps scripts running." : ". Updating restarts running scripts.")
+        }
+        return SetupRow(icon: "gearshape.2.fill", tint: needs ? .orange : (running ? .green : .secondary), title: "Daemon", detail: detail) {
             if !running {
                 Button("Start") {
                     store.startDaemon()
@@ -198,7 +204,15 @@ struct SetupView: View {
                 }
                 .controlSize(.small)
             } else {
-                Button("Config Folder") { NSWorkspace.shared.open(DaemonClient.home) }.controlSize(.small)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if needs {
+                        Button(store.restartingDaemon ? "Updating…" : "Update Daemon") { store.updateDaemon() }
+                            .controlSize(.small)
+                            .disabled(store.restartingDaemon)
+                            .help(store.daemonKeepsScripts ? "Switch to the new version in place; scripts keep running" : "Restart on the new version; running scripts restart, containers keep running")
+                    }
+                    Button("Config Folder") { NSWorkspace.shared.open(DaemonClient.home) }.controlSize(.small)
+                }
             }
         }
     }
@@ -240,6 +254,9 @@ struct SetupView: View {
                 Toggle("Install automatically", isOn: $u.autoInstall)
                     .toggleStyle(.checkbox).controlSize(.small).font(.system(size: 11))
                     .disabled(u.unsupportedReason != nil)
+                Toggle("Update the daemon manually", isOn: $u.manualDaemon)
+                    .toggleStyle(.checkbox).controlSize(.small).font(.system(size: 11))
+                    .help("After an app update LStack switches its daemon (which runs your scripts) to the new version. Daemons from 0.9.7 on switch in place and scripts keep running; older ones have to restart, which restarts your running scripts. Turn this on to choose when it happens with Update Daemon (Settings → General) or the menu banner. Until then macOS may not honor Full Disk Access for scripts the daemon starts.")
             }
         }
     }

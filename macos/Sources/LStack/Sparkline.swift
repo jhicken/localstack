@@ -20,7 +20,17 @@ struct Sparkline: View {
                     .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round))
             }
         }
-        .chartXAxis(showAxis ? .automatic : .hidden)
+        .chartXAxis {
+            if showAxis, let end = samples.last?.date {
+                // Clock times don't fit these small cards (they render as "…"); show how long ago instead.
+                AxisMarks(values: .automatic(desiredCount: 3)) { v in
+                    AxisTick(length: 2).foregroundStyle(.quaternary)
+                    AxisValueLabel(collisionResolution: .greedy) {
+                        if let d = v.as(Date.self) { Text(Self.ago(end.timeIntervalSince(d))).font(.system(size: 9)) }
+                    }
+                }
+            }
+        }
         .chartYAxis {
             if showAxis {
                 AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
@@ -31,6 +41,17 @@ struct Sparkline: View {
         }
         .chartLegend(.hidden)
         .animation(.easeInOut(duration: 0.3), value: samples.count)
+    }
+}
+
+extension Sparkline {
+    /// Compact relative time for the axis: "now", "-45s", "-4m", "-2h".
+    static func ago(_ seconds: TimeInterval) -> String {
+        let s = Int(seconds.rounded())
+        if s < 5 { return "now" }
+        if s < 90 { return "-\(s)s" }
+        if s < 90 * 60 { return "-\((s + 30) / 60)m" }
+        return "-\((s + 1800) / 3600)h"
     }
 }
 
