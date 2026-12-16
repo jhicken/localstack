@@ -11,15 +11,17 @@ final class MachineHeaderTests: XCTestCase {
         XCTAssertEqual(header.color, .green)
     }
 
-    func testAnyNonRunningServiceWarns() throws {
+    func testOnlyProblemServicesWarn() throws {
         let running = try Array(repeating: service(status: "running"), count: 9)
-        for status in ["stopped", "crashed", "errored", "starting", "stopping"] {
+        for (status, color) in [("crashed", Color.orange), ("errored", .orange), ("stopped", .green), ("starting", .green), ("stopping", .green)] {
             let services = try running + [service(status: status)]
             let header = MachineHeader(name: "Other Mac", status: "online", detail: nil, services: services)
 
             XCTAssertEqual(header.serviceSummary, "9 of 10", status)
-            XCTAssertEqual(header.color, .orange, status)
+            XCTAssertEqual(header.color, color, status)
         }
+        let autostartDown = try running + [service(status: "stopped", autostart: true)]
+        XCTAssertEqual(MachineHeader(name: "Other Mac", status: "online", detail: nil, services: autostartDown).color, .orange)
     }
 
     func testNoServicesRunning() throws {
@@ -64,10 +66,10 @@ final class MachineHeaderTests: XCTestCase {
                                    system: MachineSystem(cores: 8, memTotal: 16, samples: [])).loadSummary)
     }
 
-    private func service(status: String) throws -> ServiceState {
+    private func service(status: String, autostart: Bool = false) throws -> ServiceState {
         try JSONDecoder().decode(ServiceState.self, from: Data("""
         {
-            "name": "service", "type": "process", "autostart": false, "tags": [],
+            "name": "service", "type": "process", "autostart": \(autostart), "tags": [],
             "status": "\(status)", "health": "none", "restarts": 0,
             "config": { "name": "service", "type": "process" }
         }

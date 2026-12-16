@@ -495,7 +495,7 @@ struct MachineHeader: View {
 
     var color: Color {
         switch status {
-        case "online": return services?.contains(where: { !$0.isRunning }) == true ? .orange : .green
+        case "online": return services?.contains(where: { MenuBarStatus.problem($0) != nil }) == true ? .orange : .green
         case "connecting": return .yellow
         case "unauthorized": return .red
         case "repair": return .orange
