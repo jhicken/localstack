@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Terminal app for the dashboard / attach / shell buttons: terminal, iterm, cmux, ghostty.
+    /// Terminal app for the dashboard / attach / shell buttons: terminal, iterm, cmux, ghostty, herdr.
     /// Empty (or not installed) = Terminal.
     pub terminal: String,
     /// healthchecks.io-compatible pings (the ping key lives in the secret store).
@@ -105,6 +105,7 @@ pub const TERMINALS: &[(&str, &str, &str)] = &[
     ("iterm", "iTerm", "iTerm.app"),
     ("cmux", "cmux", "cmux.app"),
     ("ghostty", "Ghostty", "Ghostty.app"),
+    ("herdr", "Herdr", "Herdr.app"),
 ];
 
 pub fn load() -> Settings {
@@ -263,6 +264,7 @@ pub fn open_with(args: &[&str], term: Option<&str>) -> Result<(), String> {
             applescript_str(&line)
         )),
         "cmux" => open_cmux(args, &line),
+        "herdr" => open_herdr(args, &argv),
         "ghostty" => {
             let mut c = Command::new("/usr/bin/open");
             c.args(["-na", "Ghostty", "--args", "-e"]).args(&argv);
@@ -274,6 +276,34 @@ pub fn open_with(args: &[&str], term: Option<&str>) -> Result<(), String> {
         )),
     };
     res.map_err(|e| if e.starts_with(CMUX_DENIED) { e } else { format!("couldn't open {term}: {e}") })
+}
+
+// ------------------------------------------------------------------ Herdr
+
+/// The Herdr desktop app's CLI (`herdr-app`), which it installs next to herdr-core.
+fn herdr_cli() -> Option<PathBuf> {
+    [paths::user_home().join(".local/bin/herdr-app"), PathBuf::from("/opt/homebrew/bin/herdr-app"), PathBuf::from("/usr/local/bin/herdr-app")]
+        .into_iter()
+        .find(|p| p.exists())
+}
+
+/// A new tab in the Herdr window running `argv` (`herdr-app do tab.new`).
+fn open_herdr(args: &[&str], argv: &[&str]) -> Result<(), String> {
+    let cli = herdr_cli().ok_or("herdr-app isn't installed (open Herdr once so it sets up its command-line tools)")?;
+    let name = format!("lstack {}", args.join(" "));
+    let argv_json = serde_json::to_string(argv).unwrap_or_default();
+    let home = paths::user_home().to_string_lossy().into_owned();
+    let create = || spawn(Command::new(&cli).args(["do", "tab.new", "--name", name.trim(), "--folder", &home, "--argv", &argv_json]));
+    let res = match create() {
+        // The window isn't open yet: open it, give it a moment, try once more.
+        Err(_) => {
+            let _ = spawn(Command::new("/usr/bin/open").args(["-a", "Herdr"]));
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            create()
+        }
+        ok => ok,
+    };
+    res.and_then(|()| spawn(Command::new("/usr/bin/open").args(["-a", "Herdr"])))
 }
 
 // ------------------------------------------------------------------ cmux
