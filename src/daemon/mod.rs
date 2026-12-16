@@ -170,6 +170,7 @@ async fn serve() -> i32 {
     heartbeat::start(&sup);
     tokio::spawn(async move {
         s2.boot().await;
+        s2.spawn_reattach();
         envimport::spawn_watcher(s2.clone());
         docker_import::spawn_sync(s2.clone());
         secretshare::spawn_sync(s2.clone(), p2, r2);

@@ -639,6 +639,23 @@ impl Sup {
     }
 }
 
+/// True if one of `rows` (from `/containers/json`) is a running container of this docker/compose service.
+pub(super) fn has_running_container(cfg: &crate::types::ServiceConfig, rows: &[Value]) -> bool {
+    let up = |c: &&Value| matches!(c["State"].as_str(), Some("running" | "restarting"));
+    match cfg.kind.as_str() {
+        "docker" => {
+            let name = cfg.container_name();
+            rows.iter().filter(up).any(|c| c["Names"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().map(|s| s.trim_start_matches('/')) == Some(name.as_str()))))
+        }
+        "compose" => {
+            let (file, _, _) = Sup::compose_base(cfg);
+            let canon = std::fs::canonicalize(&file).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            rows.iter().filter(up).any(|c| compose_match(c, &file, &canon, cfg.project.as_deref()))
+        }
+        _ => false,
+    }
+}
+
 fn compose_match(c: &Value, file: &str, canon: &str, project: Option<&str>) -> bool {
     let labels = &c["Labels"];
     if let Some(p) = project {
@@ -708,5 +725,23 @@ mod tests {
         assert!(compose_match(&c, "/a/override.yml", "", None));
         assert!(!compose_match(&c, "/b/docker-compose.yml", "", None));
         assert!(compose_match(&c, "/zzz", "", Some("demo")));
+    }
+
+    #[test]
+    fn finds_running_containers() {
+        use crate::types::ServiceConfig;
+        let rows = vec![
+            serde_json::json!({"Names": ["/web"], "State": "running", "Labels": {}}),
+            serde_json::json!({"Names": ["/job"], "State": "exited", "Labels": {}}),
+            serde_json::json!({"Names": ["/demo-api-1"], "State": "running", "Labels": {"com.docker.compose.project": "demo"}}),
+            serde_json::json!({"Names": ["/old-db-1"], "State": "exited", "Labels": {"com.docker.compose.project": "old"}}),
+        ];
+        let docker = |c: &str| ServiceConfig { name: "x".into(), kind: "docker".into(), container: Some(c.into()), ..Default::default() };
+        let compose = |p: &str| ServiceConfig { name: "x".into(), kind: "compose".into(), compose_file: Some("/nope/compose.yml".into()), project: Some(p.into()), ..Default::default() };
+        assert!(has_running_container(&docker("web"), &rows));
+        assert!(!has_running_container(&docker("job"), &rows));
+        assert!(!has_running_container(&docker("missing"), &rows));
+        assert!(has_running_container(&compose("demo"), &rows));
+        assert!(!has_running_container(&compose("old"), &rows));
     }
 }

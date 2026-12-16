@@ -536,6 +536,47 @@ impl Sup {
         self.get_state(&cfg.name)
     }
 
+    /// Boot attaches only to containers that are already running. After a reboot the Docker engine (and
+    /// its restart policies) often bring containers up later, so keep attaching stopped docker/compose
+    /// services once their containers are running.
+    pub fn spawn_reattach(self: &Arc<Self>) {
+        let sup = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                sup.reattach_running().await;
+            }
+        });
+    }
+
+    async fn reattach_running(self: &Arc<Self>) {
+        let idle: Vec<ServiceConfig> = {
+            let g = self.lock();
+            g.services
+                .values()
+                .filter(|m| m.parent.is_none() && matches!(m.cfg.kind.as_str(), "docker" | "compose"))
+                .filter(|m| matches!(m.rt.status, "stopped" | "crashed" | "errored") && !g.busy.contains(&m.cfg.name))
+                .map(|m| m.cfg.clone())
+                .collect()
+        };
+        if idle.is_empty() || docker_api::socket_path().is_none() {
+            return;
+        }
+        let Ok(all) = docker_api::all_containers().await else { return };
+        for cfg in idle {
+            if !super::drivers::has_running_container(&cfg, &all) {
+                continue;
+            }
+            let Ok(_busy) = self.try_busy(&cfg.name) else { continue };
+            if self.attach(&cfg.name).await {
+                super::log(&format!("{}: re-attached to running container(s)", cfg.name));
+            }
+        }
+    }
+
     /// Attach to a workload that is already running (as at daemon boot) without starting anything.
     pub async fn attach(self: &Arc<Self>, name: &str) -> bool {
         let Some(gen) = self.with(name, None, |m| m.gen) else { return false };
