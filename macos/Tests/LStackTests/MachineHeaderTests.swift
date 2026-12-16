@@ -53,6 +53,17 @@ final class MachineHeaderTests: XCTestCase {
         }
     }
 
+    func testLoadSummary() {
+        let sample = SystemSample(ts: 0, cpu: 12, mem: 8, lsCpu: 1, lsMem: 1)
+        let system = MachineSystem(cores: 8, memTotal: 16, samples: [sample])
+        XCTAssertEqual(MachineHeader(name: "Other Mac", status: "online", detail: nil, system: system, busy: 3).loadSummary,
+                       "CPU 12% · MEM 50% · 3 busy")
+        XCTAssertEqual(MachineHeader(name: "Other Mac", status: "online", detail: nil, system: system).loadSummary, "CPU 12% · MEM 50%")
+        XCTAssertEqual(MachineHeader(name: "This Mac", status: "online", detail: nil, busy: 2).loadSummary, "2 busy")
+        XCTAssertNil(MachineHeader(name: "Other Mac", status: "online", detail: nil,
+                                   system: MachineSystem(cores: 8, memTotal: 16, samples: [])).loadSummary)
+    }
+
     private func service(status: String) throws -> ServiceState {
         try JSONDecoder().decode(ServiceState.self, from: Data("""
         {

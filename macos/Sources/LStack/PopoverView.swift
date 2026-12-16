@@ -15,6 +15,7 @@ struct PopoverView: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
             }
+            updateBanner
             daemonBanner
             diskAccessBanner
             cmuxBanner
@@ -27,37 +28,35 @@ struct PopoverView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 5) {
-                        if !store.machines.isEmpty {
-                            MachineHeader(name: store.localName ?? "This Mac", status: "online", detail: "this Mac",
-                                          services: store.services, collapsed: isCollapsed(Self.localKey)) { toggle(Self.localKey) }
-                        }
-                        if store.machines.isEmpty || !isCollapsed(Self.localKey) {
-                            ForEach(store.services) { s in
-                                ServiceRow(service: s)
-                            }
-                            ForEach(store.configErrors, id: \.self) { e in
-                                Label(e, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(8)
-                            }
+                        if store.machines.isEmpty {
+                            localServices
                             // This Mac's load is the card at the top of the menu.
                             ProcessList(processes: store.processes, key: Self.localKey)
-                        }
-                        ForEach(store.machines) { m in
-                            MachineHeader(name: m.name, status: m.status, detail: m.online ? (m.canControl ? nil : "view only") : (m.status == "repair" ? "pair again in Settings" : (m.error ?? m.status)),
-                                          help: m.linkDescription, services: m.services, collapsed: isCollapsed(m.name)) { toggle(m.name) }
-                                .padding(.top, 10)
-                            if !isCollapsed(m.name) {
-                                ForEach(m.services ?? []) { s in
-                                    ServiceRow(service: s)
+                        } else {
+                            // Each machine is a group: its header carries a load / busy-processes chip, and
+                            // everything that belongs to it is indented under a rail.
+                            machineGroup(Self.localKey,
+                                         header: MachineHeader(name: store.localName ?? "This Mac", status: "online", detail: "this Mac",
+                                                               services: store.services, busy: store.processes.count),
+                                         system: nil, processes: store.processes) {
+                                localServices
+                            }
+                            ForEach(store.machines) { m in
+                                machineGroup(m.name,
+                                             header: MachineHeader(name: m.name, status: m.status,
+                                                                   detail: m.online ? (m.canControl ? nil : "view only") : (m.status == "repair" ? "pair again in Settings" : (m.error ?? m.status)),
+                                                                   help: m.linkDescription, services: m.services,
+                                                                   system: m.online ? m.system : nil, busy: (m.processes ?? []).count),
+                                             system: m.online ? m.system : nil, processes: m.processes ?? []) {
+                                    ForEach(m.services ?? []) { s in
+                                        ServiceRow(service: s)
+                                    }
+                                    if m.online, (m.services ?? []).isEmpty {
+                                        Text("No services").font(.system(size: 11)).foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
+                                    }
                                 }
-                                if m.online, (m.services ?? []).isEmpty {
-                                    Text("No services").font(.system(size: 11)).foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
-                                }
-                                ProcessList(processes: m.processes ?? [], system: m.online ? m.system : nil, key: m.name)
+                                .padding(.top, 6)
                             }
                         }
                     }
@@ -100,14 +99,68 @@ struct PopoverView: View {
 
     /// Machines whose section is folded away (newline-separated names; this Mac is `localKey`).
     @AppStorage("lstack.collapsedMachines") private var collapsedRaw = ""
+    /// Machines whose load / busy-processes panel is open. Closed by default so the header stays compact.
+    @AppStorage("lstack.machineInfoOpen") private var infoOpenRaw = ""
     private static let localKey = "@local"
 
     private func isCollapsed(_ key: String) -> Bool { collapsedRaw.split(separator: "\n").contains { $0 == key } }
+    private func isInfoOpen(_ key: String) -> Bool { infoOpenRaw.split(separator: "\n").contains { $0 == key } }
 
     private func toggle(_ key: String) {
-        var set = collapsedRaw.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        collapsedRaw = Self.toggled(key, in: collapsedRaw)
+    }
+
+    private func toggleInfo(_ key: String) {
+        withAnimation(.snappy(duration: 0.2)) {
+            if isCollapsed(key) {
+                // The chip on a folded machine unfolds it with the panel showing.
+                collapsedRaw = Self.toggled(key, in: collapsedRaw)
+                if !isInfoOpen(key) { infoOpenRaw = Self.toggled(key, in: infoOpenRaw) }
+            } else {
+                infoOpenRaw = Self.toggled(key, in: infoOpenRaw)
+            }
+        }
+    }
+
+    private static func toggled(_ key: String, in raw: String) -> String {
+        var set = raw.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
         if let i = set.firstIndex(of: key) { set.remove(at: i) } else { set.append(key) }
-        withAnimation(.snappy(duration: 0.2)) { collapsedRaw = set.joined(separator: "\n") }
+        return set.joined(separator: "\n")
+    }
+
+    @ViewBuilder private var localServices: some View {
+        ForEach(store.services) { s in
+            ServiceRow(service: s)
+        }
+        ForEach(store.configErrors, id: \.self) { e in
+            Label(e, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+        }
+    }
+
+    /// A machine's header, then (indented under a rail) its load / busy-processes panel and its services.
+    private func machineGroup<Content: View>(_ key: String, header: MachineHeader, system: MachineSystem?, processes: [ProcInfo],
+                                             @ViewBuilder content: () -> Content) -> some View {
+        let collapsed = isCollapsed(key)
+        let infoOpen = isInfoOpen(key)
+        var header = header
+        header.collapsed = collapsed
+        header.infoOpen = infoOpen && !collapsed
+        header.toggle = { withAnimation(.snappy(duration: 0.2)) { toggle(key) } }
+        header.toggleInfo = { toggleInfo(key) }
+        return VStack(alignment: .leading, spacing: 5) {
+            header
+            if !collapsed {
+                VStack(spacing: 5) {
+                    if infoOpen { MachineDetails(system: system, processes: processes) }
+                    content()
+                }
+                .modifier(MachineRail())
+            }
+        }
     }
 
     private var header: some View {
@@ -126,6 +179,19 @@ struct PopoverView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+    }
+
+    @ViewBuilder private var updateBanner: some View {
+        let u = store.updater
+        if u.showBanner, let rel = u.available {
+            let busy = u.phase == .downloading || u.phase == .installing
+            Banner(icon: "arrow.down.circle.fill", tint: u.error == nil ? .blue : .orange,
+                   text: busy ? "Updating LStack to \(rel.version)…"
+                       : u.error.map { "Couldn't update to \(rel.version): \($0)" } ?? "LStack \(rel.version) is available (you have \(u.current)).",
+                   action: busy ? "Updating…" : "Update", perform: { Task { await u.install(rel) } },
+                   dismiss: u.dismissBanner, dismissHelp: "Hide this version (Settings → General still offers it)")
+                .disabled(busy)
+        }
     }
 
     @ViewBuilder private var daemonBanner: some View {
@@ -358,35 +424,73 @@ struct MachineHeader: View {
     /// Extra tooltip line (e.g. how the link travels).
     var help: String? = nil
     var services: [ServiceState]? = nil
+    /// Whole-machine load, summarised on the chip (other Macs; this Mac's is the card at the top).
+    var system: MachineSystem? = nil
+    /// Busy processes that aren't LStack services.
+    var busy = 0
     var collapsed = false
+    /// Whether the load / busy-processes panel under the header is open.
+    var infoOpen = false
     var toggle: () -> Void = {}
+    /// Set to show the chip that opens the load / busy-processes panel.
+    var toggleInfo: (() -> Void)? = nil
 
     var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(collapsed ? 0 : 90))
-                Circle().fill(color).frame(width: 7, height: 7)
-                Text(name).font(.system(size: 12, weight: .semibold))
-                if let detail { Text(detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail) }
-                Spacer()
-                if let serviceSummary {
-                    Text(serviceSummary).font(.system(size: 10)).foregroundStyle(.tertiary).monospacedDigit()
-                        .help("\(serviceSummary) services running")
+        HStack(spacing: 6) {
+            Button(action: toggle) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                        .frame(width: 8)
+                    Circle().fill(color).frame(width: 7, height: 7)
+                    Text(name).font(.system(size: 12, weight: .semibold)).lineLimit(1).layoutPriority(1)
+                    if let detail { Text(detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail) }
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help("\(name): \(status)\(help.map { " · \($0)" } ?? "") — click to \(collapsed ? "expand" : "collapse")")
+            if let toggleInfo, let chip = loadSummary {
+                Button(action: toggleInfo) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "gauge.with.dots.needle.33percent").font(.system(size: 9))
+                        Text(chip).font(.system(size: 10)).monospacedDigit().lineLimit(1)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .foregroundStyle(infoOpen ? Color.primary : Color.secondary)
+                    .background(Capsule().fill(Color.primary.opacity(infoOpen ? 0.14 : 0.06)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(infoOpen ? "Hide \(name)'s load and busy processes" : "Show \(name)'s load and busy processes")
+            }
+            if let serviceSummary {
+                Text(serviceSummary).font(.system(size: 10)).foregroundStyle(.tertiary).monospacedDigit()
+                    .help("\(serviceSummary) services running")
+            }
         }
-        .buttonStyle(.plain)
-        .help("\(name): \(status)\(help.map { " · \($0)" } ?? "") — click to \(collapsed ? "expand" : "collapse")")
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .padding(.vertical, 3)
     }
 
     var serviceSummary: String? {
         services.map { "\($0.filter(\.isRunning).count) of \($0.count)" }
+    }
+
+    /// Compact load for the header chip, e.g. "CPU 12% · MEM 63% · 3 busy"; nil when there's nothing to show.
+    var loadSummary: String? {
+        var parts: [String] = []
+        if let last = system?.samples?.last {
+            parts.append("CPU \(Fmt.pct(last.cpu))")
+            if let t = system?.memTotal, t > 0 { parts.append("MEM \(Fmt.pct(last.mem / t * 100))") }
+        }
+        if busy > 0 { parts.append("\(busy) busy") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var color: Color {
@@ -397,6 +501,36 @@ struct MachineHeader: View {
         case "repair": return .orange
         default: return .gray
         }
+    }
+}
+
+/// Indents a machine's contents under a thin vertical line that starts at its header's chevron,
+/// so it's clear what belongs to which machine.
+struct MachineRail: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.leading, 14)
+            .overlay(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.13)).frame(width: 2).padding(.leading, 9)
+            }
+    }
+}
+
+/// The panel a machine header's load chip opens: whole-machine load (other Macs) and busy processes.
+struct MachineDetails: View {
+    let system: MachineSystem?
+    let processes: [ProcInfo]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let system, !(system.samples ?? []).isEmpty { MachineLoadRow(system: system) }
+            if !processes.isEmpty {
+                Text("Busy processes").font(.system(size: 9, weight: .semibold)).textCase(.uppercase)
+                    .foregroundStyle(.secondary).padding(.horizontal, 10).padding(.top, 2)
+                BusyProcessRows(processes: processes).padding(.horizontal, 10)
+            }
+        }
+        .padding(.bottom, 4)
     }
 }
 
@@ -464,66 +598,65 @@ struct MachineLoadRow: View {
     }
 }
 
-/// A machine's load (other Macs) plus busy processes that aren't LStack services
-/// (over the thresholds in Settings → Monitoring). Folding is remembered per machine.
+/// This Mac's busy processes that aren't LStack services (over the thresholds in Settings → Monitoring),
+/// when no other Macs are paired. Folding is remembered.
 struct ProcessList: View {
     let processes: [ProcInfo]
-    var system: MachineSystem?
     @AppStorage private var open: Bool
-    @State private var all = false
-    private static let collapsed = 5
 
-    init(processes: [ProcInfo], system: MachineSystem? = nil, key: String) {
+    init(processes: [ProcInfo], key: String) {
         self.processes = processes
-        self.system = system
         _open = AppStorage(wrappedValue: true, "lstack.procs.\(key)")
     }
 
-    private var hasLoad: Bool { !(system?.samples ?? []).isEmpty }
-
     var body: some View {
-        if !processes.isEmpty || hasLoad {
+        if !processes.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
                             .rotationEffect(.degrees(open ? 90 : 0))
-                        Text(hasLoad ? "Machine" : "Other busy processes").font(.system(size: 10, weight: .semibold)).textCase(.uppercase)
+                        Text("Other busy processes").font(.system(size: 10, weight: .semibold)).textCase(.uppercase)
                         Spacer()
-                        if !processes.isEmpty {
-                            Text("\(processes.count) busy").font(.system(size: 10)).foregroundStyle(.tertiary)
-                        }
+                        Text("\(processes.count) busy").font(.system(size: 10)).foregroundStyle(.tertiary)
                     }
                     .foregroundStyle(.secondary)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 10)
-                if open {
-                    if let system, hasLoad { MachineLoadRow(system: system) }
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(all ? processes : Array(processes.prefix(Self.collapsed))) { p in
-                            HStack(spacing: 8) {
-                                Text(p.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
-                                Text(verbatim: String(p.pid)).font(.system(size: 9)).foregroundStyle(.tertiary).monospacedDigit()
-                                Spacer()
-                                Text(Fmt.pct(p.cpu)).frame(width: 46, alignment: .trailing)
-                                Text(Fmt.bytes(p.mem)).frame(width: 64, alignment: .trailing).foregroundStyle(.secondary)
-                                Text((p.net ?? 0) > 0 ? Fmt.rate(p.net) : "")
-                                    .frame(width: 62, alignment: .trailing).foregroundStyle(.secondary)
-                            }
-                            .font(.system(size: 10.5)).monospacedDigit()
-                        }
-                        if processes.count > Self.collapsed {
-                            Button(all ? "Show fewer" : "Show all \(processes.count)") { withAnimation(.snappy(duration: 0.2)) { all.toggle() } }
-                                .buttonStyle(.link).font(.system(size: 10))
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                }
+                if open { BusyProcessRows(processes: processes).padding(.horizontal, 10) }
             }
             .padding(.top, 6)
             .padding(.bottom, 2)
+        }
+    }
+}
+
+/// Busy processes, the first few with a "Show all" link.
+struct BusyProcessRows: View {
+    let processes: [ProcInfo]
+    @State private var all = false
+    private static let collapsed = 5
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(all ? processes : Array(processes.prefix(Self.collapsed))) { p in
+                HStack(spacing: 8) {
+                    Text(p.name).font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: String(p.pid)).font(.system(size: 9)).foregroundStyle(.tertiary).monospacedDigit()
+                    Spacer()
+                    Text(Fmt.pct(p.cpu)).frame(width: 46, alignment: .trailing)
+                    Text(Fmt.bytes(p.mem)).frame(width: 64, alignment: .trailing).foregroundStyle(.secondary)
+                    Text((p.net ?? 0) > 0 ? Fmt.rate(p.net) : "")
+                        .frame(width: 62, alignment: .trailing).foregroundStyle(.secondary)
+                }
+                .font(.system(size: 10.5)).monospacedDigit()
+            }
+            if processes.count > Self.collapsed {
+                Button(all ? "Show fewer" : "Show all \(processes.count)") { withAnimation(.snappy(duration: 0.2)) { all.toggle() } }
+                    .buttonStyle(.link).font(.system(size: 10))
+            }
         }
     }
 }
