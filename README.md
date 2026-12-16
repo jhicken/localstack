@@ -89,7 +89,7 @@ LStack ships as **one app**. `LStack.app` contains the SwiftUI menu bar app and 
 
    You can reopen this window later from the ⚙ **Settings** button in the popover.
 
-**Updating.** Run the install line above again, or quit LStack, replace the app in Applications and open it again. The background service (daemon) is versioned separately from the app (an API *protocol* number, shown by `lstack setup status`), so a new app release keeps using the daemon that's already running, and your scripts keep running. LStack only asks to restart the daemon when a release needs a newer protocol than the running one provides (the release notes say so). Newer features that need a newer daemon (the CLI says "the background service is older than this command") become available whenever you run `lstack daemon restart`; restarting stops scripts LStack started (autostart ones start again) and containers keep running. Developers can set `LSTACK_STRICT_DAEMON=1` to require the exact same build instead. The first update to a release with this scheme still restarts the daemon once, because older daemons don't report a protocol.
+**Updating.** LStack updates itself. It checks GitHub for a new release 15 seconds after launch and then every 6 hours. When it finds one, it downloads the zip, checks it against the release's SHA-256 and checks that the new app is signed with the same certificate as the running one. Then it swaps the app in place and relaunches. Your services keep running. Turn off **Settings → General → Updates → Install automatically** to get a banner with an **Update** button instead. If `/Applications` isn't writable, automatic installs fall back to that banner, and **Update** asks for an administrator password. You can still run the install line above again, or quit LStack, replace the app in Applications and open it again. Releases are all signed with one certificate, so macOS keeps the permissions you granted (Full Disk Access, Automation, incoming connections) across updates. Updating from an ad-hoc signed release (0.9.2 or earlier) asks for them one last time. The background service (daemon) is versioned separately from the app (an API *protocol* number, shown by `lstack setup status`), so a new app release keeps using the daemon that's already running, and your scripts keep running. LStack only asks to restart the daemon when a release needs a newer protocol than the running one provides (the release notes say so). Newer features that need a newer daemon (the CLI says "the background service is older than this command") become available whenever you run `lstack daemon restart`; restarting stops scripts LStack started (autostart ones start again) and containers keep running. Developers can set `LSTACK_STRICT_DAEMON=1` to require the exact same build instead. The first update to a release with this scheme still restarts the daemon once, because older daemons don't report a protocol.
 
 You can do the same from a terminal:
 
@@ -331,7 +331,7 @@ You can also manage this in **Settings → Monitoring**, where you set the ping 
 
 ## Other machines
 
-A Mac can watch other Macs that run LStack. Their services and busy processes then appear, grouped by machine, in the menu bar, `lstack ls`, `lstack top` and the web dashboard. In the menu bar, each other Mac shows a Load row with CPU and memory sparklines above its busy processes. Machine sections can be collapsed, and the menu bar remembers which ones are.
+A Mac can watch other Macs that run LStack. Their services and busy processes then appear, grouped by machine, in the menu bar, `lstack ls`, `lstack top` and the web dashboard. In the menu bar, each Mac's header carries a load chip (CPU, memory and busy-process count) and its services are indented beneath it. Click the chip to open that Mac's Load row (CPU and memory sparklines) and busy processes right under the header; it starts closed. Machine sections and load panels can be collapsed, and the menu bar remembers which ones are.
 
 Each paired Mac's web servers can be **forwarded to this Mac**, per service and **off by default**. Turn it on with the switch next to a service's addresses (or **Settings → Machines**, or `lstack forwards enable web@studio`). A service on the other Mac at `127.0.0.1:3000` then shows up here as `http://localhost:3000`, marked 🔒 "via studio" in every interface. Until then its addresses are shown disabled. Everything goes through one end-to-end encrypted link per Mac.
 
@@ -478,7 +478,7 @@ autostart: true
 ## Behavior notes
 
 - Scripts run in their own process group under `$SHELL -l` (see Shell environment). Stopping sends SIGTERM, then SIGKILL after 8 s.
-- When the daemon exits, it stops scripts but **leaves containers running**. On restart it re-adopts them, and it reaps orphaned script process groups if the daemon was killed.
+- When the daemon exits, it stops scripts but **leaves containers running**. On restart it re-adopts them, and it reaps orphaned script process groups if the daemon was killed. Containers that come up later, for example when Docker starts after LStack at login or a restart policy brings them back, are picked up within about 10 seconds.
 - Quitting the menu bar app leaves the daemon running by default. Turn on **Settings → Stop everything when I quit** to run `lstack daemon stop` on quit, which also ends forwards and the link to other Macs. Containers keep running.
 - At login, the daemon waits up to 10 minutes for Docker Desktop before it starts container services.
 - **Docker sync.** `lstack docker sync on` checks `docker ps -a` every 5 s: containers (and compose projects, one service each) that appear are registered, and services registered this way (`discovered: true`) are removed once their container is gone for two checks in a row. Services you added yourself are never removed. Nothing is dropped while the Docker engine is unreachable. While sync is on, a service you `rm` for a container that still exists is registered again, so use `lstack docker sync off` first.
@@ -502,7 +502,8 @@ LSTACK_HOME=/tmp/lt LSTACK_PORT=7499 cargo run -- daemon run   # isolated daemon
 
 macos/build.sh                      # → dist/LStack.app, .zip and .dmg
 macos/build.sh --install            # …and copy to /Applications + launch
-SIGN_IDENTITY="Developer ID Application: …" macos/build.sh      # real signing (default: ad-hoc)
+macos/signing.sh status             # which certificate builds are signed with
+SIGN_IDENTITY="Developer ID Application: …" macos/build.sh      # sign with another identity ("-": ad-hoc)
 
 LSTACK_SNAPSHOT=out.png dist/LStack.app/Contents/MacOS/LStack   # render the popover to a PNG
 ```
@@ -531,6 +532,14 @@ macos/release.sh current --skip-build  # retry a failed upload of what's already
 Everything runs on this Mac; GitHub Actions isn't used. The script requires a clean tree that is up to date with origin and the GitHub CLI (`gh auth login`). It runs `cargo test` and `cargo clippy -D warnings`, bumps `version` in `Cargo.toml` and `Cargo.lock`, commits `chore: release vX.Y.Z` and tags it. Then it builds the dmg, zip and checksums with `macos/build.sh`, pushes the branch and tag together, and creates the GitHub release with those files (or replaces the assets if it already exists). If the checks or the build fail, it removes the bump commit and tag, leaving the tree as it was.
 
 - **Building on GitHub instead.** `macos/release.sh --ci` pushes without building and starts the release workflow (`.github/workflows/release.yml`), which builds on a macOS runner. The workflow only runs when started this way or from the Actions tab (for example, to rebuild an existing tag); pushing a tag doesn't trigger it.
-- **Code signing.** Builds are ad-hoc signed. The first time you open a downloaded copy, right-click the app and choose **Open**.
+- **Code signing.** Builds are signed with a self-signed certificate, **LStack Release Signing**. macOS ties permissions to the signing identity, so keeping one certificate means installed Macs keep Full Disk Access and other grants across updates, and the in-app updater installs only builds signed with it. Without it in the keychain, `macos/build.sh` signs ad-hoc with a warning, and `release.sh` refuses to publish unless you pass `--allow-adhoc`. Set it up once:
+
+  ```sh
+  macos/signing.sh create            # make it, import it into the login keychain, write a backup .p12 + password
+  macos/signing.sh import FILE.p12   # on another build Mac
+  macos/signing.sh ci FILE.p12       # store it as GitHub secrets for `release.sh --ci`
+  ```
+
+  Keep the backup and its password somewhere safe, such as 1Password. Anyone who has them can sign builds that LStack's updater will install. If you lose them, a new certificate makes every Mac grant its permissions again once. The certificate isn't trusted by Gatekeeper, so the first time you open a copy downloaded in a browser, right-click the app and choose **Open**. The install line and in-app updates don't need this.
 
 See [docs/PLAN.md](docs/PLAN.md) for the roadmap.

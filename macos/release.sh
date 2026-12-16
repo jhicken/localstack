@@ -16,12 +16,14 @@
 #   --draft         create the release as a draft
 #   --ci            don't build here: push, then start the GitHub Actions workflow to build and upload
 #   --skip-checks   don't run cargo test / clippy
+#   --allow-adhoc   release without the "LStack Release Signing" certificate (macos/signing.sh); installed
+#                   copies won't auto-update to it and macOS will ask for every permission again
 #   --dry-run       run the checks and show the new version, but change nothing
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-BUMP=patch; LOCAL=1; BUILD=1; DRAFT=(); CHECKS=1; DRY=0
+BUMP=patch; LOCAL=1; BUILD=1; DRAFT=(); CHECKS=1; DRY=0; ADHOC=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     patch|minor|major|current) BUMP="$1"; shift ;;
@@ -31,8 +33,9 @@ while [[ $# -gt 0 ]]; do
     --skip-build) BUILD=0; shift ;;
     --draft) DRAFT=(--draft); shift ;;
     --skip-checks) CHECKS=0; shift ;;
+    --allow-adhoc) ADHOC=1; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -51,6 +54,12 @@ REPO_URL="$(git remote get-url origin | sed -E 's#^(ssh://)?git@github\.com[:/]#
 if [[ $DRY == 0 ]]; then
   command -v gh >/dev/null || die "GitHub CLI not found — brew install gh"
   gh auth status >/dev/null 2>&1 || die "not logged in to GitHub — run: gh auth login"
+fi
+# Releases must be signed with the one stable certificate: the in-app updater only installs builds signed with
+# it, and macOS keeps permissions only across builds signed by the same identity.
+if [[ $LOCAL == 1 && $BUILD == 1 && $ADHOC == 0 && -z "${SIGN_IDENTITY:-}" ]]; then
+  security find-identity -p codesigning | awk '/"LStack Release Signing"/{f=1} END{exit !f}' \
+    || die "no \"LStack Release Signing\" certificate in the keychain — run macos/signing.sh create (or import), or pass --allow-adhoc"
 fi
 step "fetching origin"
 git fetch -q --tags origin
@@ -128,6 +137,9 @@ if [[ $LOCAL == 1 ]]; then
     macos/build.sh
   fi
   for a in "${ASSETS[@]:0:2}"; do [[ -f "$a" ]] || die "missing $a"; done
+  if [[ $ADHOC == 0 ]] && codesign -d -r- dist/LStack.app 2>&1 | grep -q cdhash; then
+    die "dist/LStack.app is signed ad-hoc — rebuild with the release certificate, or pass --allow-adhoc"
+  fi
   (cd dist && shasum -a 256 "LStack-$NEW-$ARCH.dmg" "LStack-$NEW-$ARCH.zip" > "LStack-$NEW-$ARCH.sha256")
 fi
 

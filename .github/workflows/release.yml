@@ -40,8 +40,32 @@ jobs:
         run: |
           cargo test --release --quiet
 
+      # The release certificate (macos/signing.sh ci): installed copies only update to builds signed with it.
+      - name: Import signing certificate
+        env:
+          P12: ${{ secrets.LSTACK_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.LSTACK_SIGNING_PASSWORD }}
+        run: |
+          [[ -n "$P12" ]] || { echo "::error::LSTACK_SIGNING_P12 secret missing - run macos/signing.sh ci FILE.p12"; exit 1; }
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPW="$(openssl rand -hex 16)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
+          echo "SIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+
       - name: Build app, zip and dmg
-        run: macos/build.sh
+        run: |
+          macos/build.sh
+          if codesign -d -r- dist/LStack.app 2>&1 | grep -q cdhash; then echo "::error::built ad-hoc"; exit 1; fi
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
       - name: Checksums
         run: |

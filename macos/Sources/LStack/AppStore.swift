@@ -7,6 +7,7 @@ import UserNotifications
 @MainActor
 @Observable
 final class AppStore {
+    let updater = Updater()
     var services: [ServiceState] = []
     var history: [String: [MetricSample]] = [:]
     var connected = false
@@ -590,6 +591,7 @@ final class AppStore {
 
     /// Called once at launch. Returns true if the setup window should be shown.
     func launch() async -> Bool {
+        updater.start()
         guard Helper.url != nil, ProcessInfo.processInfo.environment["LSTACK_SNAPSHOT"] == nil else { return false }
         // Without Full Disk Access a restarted daemon would start scripts that can't reach other apps' data, so
         // leave whatever daemon is running (even an older one) and its services alone until access is granted.

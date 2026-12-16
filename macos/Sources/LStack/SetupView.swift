@@ -207,6 +207,8 @@ struct SetupView: View {
 
     private var generalCard: some View {
         VStack(spacing: 0) {
+            updatesRow
+            Divider().padding(.leading, 52)
             terminalRow
             if let c = store.settings?.cmux, c.installed, store.settings?.terminal == "cmux" || store.cmuxDenied != nil {
                 Divider().padding(.leading, 52)
@@ -217,6 +219,46 @@ struct SetupView: View {
         }
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.background.secondary))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator.opacity(0.6)))
+    }
+
+    private var updatesRow: some View {
+        @Bindable var u = store.updater
+        let busy = u.phase != .idle
+        return SetupRow(icon: "arrow.down.circle.fill", tint: u.available == nil ? .blue : .orange, title: "Updates", detail: updatesDetail) {
+            VStack(alignment: .trailing, spacing: 6) {
+                if let rel = u.available {
+                    Button(u.phase == .downloading || u.phase == .installing ? "Updating…" : "Update to \(rel.version)") {
+                        Task { await u.install(rel) }
+                    }
+                    .controlSize(.small)
+                    .disabled(busy)
+                } else {
+                    Button(u.phase == .checking ? "Checking…" : "Check Now") { Task { await u.check(userInitiated: true) } }
+                        .controlSize(.small)
+                        .disabled(busy || u.unsupportedReason != nil)
+                }
+                Toggle("Install automatically", isOn: $u.autoInstall)
+                    .toggleStyle(.checkbox).controlSize(.small).font(.system(size: 11))
+                    .disabled(u.unsupportedReason != nil)
+            }
+        }
+    }
+
+    private var updatesDetail: String {
+        let u = store.updater
+        var parts = ["Version \(u.current)"]
+        if let why = u.unsupportedReason {
+            parts.append(why)
+        } else if let e = u.error {
+            parts.append(e)
+        } else if let rel = u.available {
+            parts.append("\(rel.version) is available")
+        } else if let t = u.lastChecked {
+            parts.append("up to date (checked \(RelativeDateTimeFormatter().localizedString(for: t, relativeTo: .now)))")
+        } else {
+            parts.append("checks GitHub every 6 hours")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var terminalRow: some View {

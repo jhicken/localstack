@@ -5,13 +5,22 @@
 #   macos/build.sh             build dist/LStack.app, dist/LStack-<ver>.zip, dist/LStack-<ver>.dmg
 #   macos/build.sh --install   …then replace /Applications/LStack.app and launch it
 #
-# SIGN_IDENTITY="Developer ID Application: …" signs with a real identity (default: ad-hoc "-").
+# Signs with the "LStack Release Signing" certificate when it's in the keychain (see macos/signing.sh), so
+# macOS keeps the permissions it granted earlier builds. Otherwise ad-hoc, which makes macOS ask again.
+#   SIGN_IDENTITY="…"   sign with another identity ("-" forces ad-hoc)
+#   SIGN_KEYCHAIN=path   look for the identity in this keychain (CI)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
-SIGN="${SIGN_IDENTITY:--}"
 ARCH="$(uname -m)"
+KEYCHAIN=(); [[ -n "${SIGN_KEYCHAIN:-}" ]] && KEYCHAIN=(--keychain "$SIGN_KEYCHAIN")
+SIGN="${SIGN_IDENTITY:-}"
+if [[ -z "$SIGN" ]]; then
+  # The SHA-1 rather than the name, which would be ambiguous if the certificate were imported twice.
+  SIGN="$(security find-identity -p codesigning ${SIGN_KEYCHAIN:+"$SIGN_KEYCHAIN"} | awk '/"LStack Release Signing"/&& !f {print $2; f=1}')"
+  [[ -n "$SIGN" ]] || { SIGN="-"; echo "⚠ no \"LStack Release Signing\" certificate (macos/signing.sh create): signing ad-hoc, so macOS will ask for permissions again"; }
+fi
 
 # --install is for local use: a faster Rust profile, and no zip/dmg.
 LOCAL=0; [[ "${1:-}" == "--install" ]] && LOCAL=1
@@ -59,10 +68,12 @@ PLIST
 # Hardened runtime even for ad-hoc builds: other processes of yours can't attach a debugger to read
 # memory, and DYLD_* variables can't inject code.
 RUNTIME=(--options runtime)
-[[ "$SIGN" != "-" ]] && RUNTIME+=(--timestamp)
-codesign --force --sign "$SIGN" "${RUNTIME[@]+"${RUNTIME[@]}"}" --identifier dev.lstack.cli "$APP/Contents/Helpers/lstack"
-codesign --force --sign "$SIGN" "${RUNTIME[@]+"${RUNTIME[@]}"}" "$APP"
+# Apple's timestamp server is only useful (and only needed for notarization) with a Developer ID.
+[[ "$SIGN" == "Developer ID"* ]] && RUNTIME+=(--timestamp)
+codesign --force --sign "$SIGN" "${KEYCHAIN[@]+"${KEYCHAIN[@]}"}" "${RUNTIME[@]}" --identifier dev.lstack.cli "$APP/Contents/Helpers/lstack"
+codesign --force --sign "$SIGN" "${KEYCHAIN[@]+"${KEYCHAIN[@]}"}" "${RUNTIME[@]}" "$APP"
 codesign --verify --strict "$APP"
+echo "  signed: $(codesign -d -r- "$APP" 2>&1 | sed -n 's/^# designated => //p')"
 
 echo "✓ $APP  ($(du -sh "$APP" | cut -f1))"
 if [[ $LOCAL == 0 ]]; then
