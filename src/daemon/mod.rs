@@ -9,6 +9,7 @@ mod drivers;
 pub mod exec;
 pub mod health;
 pub mod forwards;
+pub mod handoff;
 pub mod link;
 pub mod heartbeat;
 pub mod peers;
@@ -81,6 +82,7 @@ pub fn write_info(info: &DaemonInfo) {
 
 /// Run the daemon in the foreground (this is what launchd invokes).
 pub fn run() -> i32 {
+    handoff::snapshot_children();
     paths::ensure_dirs();
     if let Some(info) = crate::client::read_info() {
         if info.pid != std::process::id() as i32 && crate::client::ping(&info) {
@@ -187,9 +189,19 @@ async fn serve() -> i32 {
             _ = hup.recv() => log(&format!("reloaded: {:?}", sup.reload())),
         }
     }
-    log("shutting down…");
     state_remote_stop.stop();
     peers.shutdown();
+    if handoff::requested() {
+        log(&format!("upgrading in place to {} (scripts keep running)…", paths::self_exe().display()));
+        sup.prepare_handoff();
+        let err = handoff::exec(&sup);
+        log(&format!("upgrade failed, restarting instead: {err}"));
+        let running: Vec<String> = sup.list().into_iter().filter(|s| s.kind == "process" && s.status == "running").map(|s| s.name).collect();
+        let _ = std::fs::write(paths::resume_file(), serde_json::json!({ "at": now_ms(), "services": running }).to_string());
+        sup.shutdown().await;
+        return 1;
+    }
+    log("shutting down…");
     sup.shutdown().await;
     if let Some(mut i) = crate::client::read_info() {
         if i.pid == info.pid {

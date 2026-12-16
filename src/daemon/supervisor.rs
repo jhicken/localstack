@@ -65,12 +65,16 @@ pub struct Rt {
     pub last_error: Option<String>,
     /// Driver-reported health (e.g. docker HEALTHCHECK).
     pub native_health: Option<&'static str>,
+    /// Why the driver reports it unhealthy (failing container health check, exited container).
+    pub native_health_reason: Option<String>,
     /// Newest log timestamp we already have (avoid replaying logs when re-attaching).
     pub log_since: Option<i64>,
     // process
     pub stdin: Option<mpsc::UnboundedSender<Vec<u8>>>,
     pub stopping: bool,
     pub exited: Option<watch::Receiver<bool>>,
+    /// Daemon-side stdin/stdout/stderr pipe fds, kept for a handoff to a new daemon image.
+    pub pipes: Option<[i32; 3]>,
     // docker / compose
     pub wanted: bool,
     pub cancelled: bool,
@@ -88,10 +92,12 @@ impl Default for Rt {
             exit_code: None,
             last_error: None,
             native_health: None,
+            native_health_reason: None,
             log_since: None,
             stdin: None,
             stopping: false,
             exited: None,
+            pipes: None,
             wanted: false,
             cancelled: false,
             ids: vec![],
@@ -138,6 +144,8 @@ pub struct Managed {
     start_task: Option<AbortHandle>,
     start_at: Option<i64>,
     health: &'static str,
+    /// Why the last health check failed.
+    health_reason: Option<String>,
     health_task: Option<AbortHandle>,
     metrics: Option<MetricSample>,
     net: Option<Net>,
@@ -160,8 +168,15 @@ impl Managed {
     pub fn system(&self, msg: impl Into<String>) {
         self.logs.push("system", msg.into());
     }
-    fn sys(&self, msg: &str) {
+    pub(super) fn sys(&self, msg: &str) {
         self.logs.push("system", format!("[lstack] {msg}"));
+    }
+    fn health_reason_now(&self) -> Option<String> {
+        if self.health_now() != "unhealthy" {
+            return None;
+        }
+        let r = if self.cfg.healthcheck.is_some() { self.health_reason.clone() } else { self.rt.native_health_reason.clone() };
+        r.map(crate::scrub::scrub_string)
     }
     fn health_now(&self) -> &'static str {
         if self.rt.status != "running" {
@@ -181,6 +196,7 @@ impl Managed {
             tags: self.cfg.tags.clone().unwrap_or_default(),
             status: self.rt.status.to_string(),
             health: self.health_now().to_string(),
+            health_reason: self.health_reason_now(),
             pid: self.rt.pid,
             started_at: if self.rt.status == "running" { self.rt.started_at } else { None },
             exit_code: self.rt.exit_code,
@@ -348,7 +364,8 @@ impl Sup {
 
     pub async fn boot(self: &Arc<Self>) {
         self.reload();
-        self.cleanup_orphans();
+        let handed = super::handoff::adopt(self);
+        self.cleanup_orphans(&handed);
         let names: Vec<(String, u64)> = self.lock().services.values().map(|m| (m.cfg.name.clone(), m.gen)).collect();
         let mut set = JoinSet::new();
         for (name, gen) in names {
@@ -416,6 +433,21 @@ impl Sup {
             }
         });
         self.loops.lock().unwrap().push(h.abort_handle());
+    }
+
+    /// Quiesce before exec'ing a new image: background work stops, scripts keep running.
+    pub fn prepare_handoff(&self) {
+        for h in self.loops.lock().unwrap().drain(..) {
+            h.abort();
+        }
+        let mut g = self.lock();
+        for m in g.services.values_mut() {
+            m.abort_tasks();
+            m.rt.dispose();
+            m.logs.close();
+        }
+        drop(g);
+        self.write_state();
     }
 
     pub async fn shutdown(self: &Arc<Self>) {
@@ -730,6 +762,7 @@ impl Sup {
         Managed {
             logs: Arc::new(LogStore::new(&cfg.name)),
             health: if cfg.healthcheck.is_some() { "unknown" } else { "none" },
+            health_reason: None,
             cfg,
             pending: None,
             rt: Rt::default(),
@@ -1029,11 +1062,19 @@ impl Sup {
                 if sup.with(&name, None, |m| m.rt.status == "running") != Some(true) {
                     return;
                 }
-                let next = if health::check(&hc).await { "healthy" } else { "unhealthy" };
+                let res = health::check(&hc).await;
+                let next = if res.is_ok() { "healthy" } else { "unhealthy" };
+                let reason = res.err();
                 sup.with(&name, None, |m| {
-                    if m.health != next {
+                    if m.health != next || m.health_reason != reason {
+                        if m.health != next {
+                            m.sys(&match &reason {
+                                Some(r) => format!("health: {next} — {r}"),
+                                None => format!("health: {next}"),
+                            });
+                        }
                         m.health = next;
-                        m.sys(&format!("health: {next}"));
+                        m.health_reason = reason;
                         sup.changed(m);
                     }
                 });
@@ -1322,10 +1363,13 @@ impl Sup {
     }
 
     /// If the daemon died without cleaning up, kill process groups it left behind (verified by start time).
-    fn cleanup_orphans(&self) {
+    fn cleanup_orphans(&self, handed: &HashSet<String>) {
         let Ok(text) = std::fs::read_to_string(paths::state_file()) else { return };
         let state: HashMap<String, serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
         for (name, v) in state {
+            if handed.contains(&name) {
+                continue;
+            }
             let (Some(pid), Some(at)) = (v["pid"].as_i64(), v["startedAt"].as_i64()) else { continue };
             let pid = pid as i32;
             if procinfo::start_time(pid).is_some_and(|st| (st - at).abs() < 5_000) {
@@ -1333,7 +1377,11 @@ impl Sup {
                 self.with(&name, None, |m| m.sys(&format!("stopped orphaned process group {pid} from a previous daemon")));
             }
         }
-        let _ = std::fs::remove_file(paths::state_file());
+        if handed.is_empty() {
+            let _ = std::fs::remove_file(paths::state_file());
+        } else {
+            self.write_state();
+        }
     }
 }
 

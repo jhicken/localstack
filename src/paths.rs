@@ -52,6 +52,11 @@ pub fn resume_file() -> PathBuf {
     home().join("resume.json")
 }
 
+/// Scripts handed from one daemon image to the next during an in-place upgrade (`daemon::handoff`).
+pub fn handoff_file() -> PathBuf {
+    home().join("handoff.json")
+}
+
 pub fn default_port() -> u16 {
     std::env::var("LSTACK_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7317)
 }

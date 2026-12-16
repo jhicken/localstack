@@ -327,6 +327,9 @@ pub struct ServiceState {
     pub tags: Vec<String>,
     pub status: String,
     pub health: String,
+    /// Why it's unhealthy (only while `health` is "unhealthy").
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub health_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pid: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]

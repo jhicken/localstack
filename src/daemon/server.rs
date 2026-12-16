@@ -184,6 +184,7 @@ pub fn router(st: AppState) -> Router {
         .route("/api/onepassword/peers/decline", post(op_peer_decline))
         .route("/api/reload", post(|State(st): State<AppState>| async move { to_json(st.sup.reload()) }))
         .route("/api/shutdown", post(shutdown))
+        .route("/api/daemon/upgrade", post(upgrade))
         .route("/api/open-dashboard", post(|q: Q| async move { open_terminal_with(&["top"], q.get("terminal").cloned()).await }))
         .route("/api/heartbeat/test", post(heartbeat_test))
         .route("/api/machines", get(machines_list).post(machine_add))
@@ -801,6 +802,12 @@ async fn shutdown(State(st): State<AppState>) -> Res {
     ok()
 }
 
+/// Re-exec the installed binary in place; running scripts keep running (see `handoff`).
+async fn upgrade(State(st): State<AppState>) -> Res {
+    super::handoff::request();
+    shutdown(State(st)).await
+}
+
 async fn open_term(State(st): State<AppState>, Path(name): Path<String>, q: Q) -> Res {
     let s = st.sup.get_state(&name)?;
     open_terminal_with(&[if s.kind == "process" { "attach" } else { "exec" }, &s.name], q.get("terminal").cloned()).await
@@ -868,7 +875,7 @@ async fn settings_update(body: Bytes) -> Res {
     }
     if let Some(t) = v.get("terminal").and_then(Value::as_str) {
         if !t.is_empty() && !super::terminal::is_known(t) {
-            return Err(ApiErr(400, format!("unknown terminal {t:?} (terminal, iterm, cmux, ghostty)")));
+            return Err(ApiErr(400, format!("unknown terminal {t:?} (terminal, iterm, cmux, ghostty, herdr)")));
         }
         s.terminal = t.to_string();
     }

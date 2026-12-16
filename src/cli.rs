@@ -34,7 +34,7 @@ fn help() -> String {
   lstack setup [--cli] [--login] [--app <path>]   install the CLI + start at login
   lstack setup status|repair [--keep-daemon]|uninstall
   lstack remote [on|off|passwd|share|status]   web dashboard for other machines (see below)
-  lstack terminal [terminal|iterm|cmux|ghostty]   app used to open the dashboard / attach
+  lstack terminal [terminal|iterm|cmux|ghostty|herdr]   app used to open the dashboard / attach
   lstack terminal cmux --fix     let LStack open cmux workspaces (socket password mode)
   lstack env <name> [--values]   variables in the service's env files (secrets are never shown)
   lstack env <name> set KEY=VALUE…|rm KEY… [--file .env.lstack]   edit the env file
@@ -58,7 +58,8 @@ fn help() -> String {
   lstack ps [--machine <m>]      busy processes (over the CPU/mem/net thresholds), per machine
   lstack machine ls|add|rm|rename   watch other Macs (their services show up everywhere)
   lstack heartbeat [status|key|machine|set|off|test]   healthchecks.io-compatible pings
-  lstack daemon run|start|stop|restart|status|logs
+  lstack daemon run|start|stop|restart|upgrade|status|logs   (upgrade: switch to the installed
+                                 binary in place; running scripts keep running)
   lstack reload                  re-read {}
 
 {}
@@ -1440,6 +1441,29 @@ fn cmd_startup(args: &[String]) -> R {
     }
 }
 
+fn report(res: R) -> i32 {
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{}", c::red(&format!("error: {e}")));
+            1
+        }
+    }
+}
+
+/// Ask a running daemon to exec the installed binary in place. None if it doesn't support that.
+fn upgrade_in_place(i: &crate::types::DaemonInfo) -> Option<R> {
+    Client::new(i.clone()).req::<serde_json::Value>("POST", "/api/daemon/upgrade", None).ok()?;
+    for _ in 0..75 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(n) = client::read_info().filter(|n| n.started_at != i.started_at && client::ping(n)) {
+            println!("{} daemon upgraded to {} (pid {}, scripts kept running)", c::green("●"), n.version, n.pid);
+            return Some(Ok(()));
+        }
+    }
+    Some(Err("the daemon did not come back after the upgrade".into()))
+}
+
 fn cmd_daemon(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     if sub == "run" {
@@ -1447,6 +1471,14 @@ fn cmd_daemon(args: &[String]) -> i32 {
     }
     let info = client::read_info();
     let alive = info.as_ref().is_some_and(client::ping);
+    let sub = match (sub, &info) {
+        ("upgrade", Some(i)) if alive => match upgrade_in_place(i) {
+            Some(r) => return report(r),
+            None => "restart", // daemons before 0.9.7 can't upgrade in place
+        },
+        ("upgrade", _) => "restart",
+        _ => sub,
+    };
     let res: R = (|| {
         match sub {
             "start" => {
@@ -1493,13 +1525,7 @@ fn cmd_daemon(args: &[String]) -> i32 {
         }
         Ok(())
     })();
-    match res {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("{}", c::red(&format!("error: {e}")));
-            1
-        }
-    }
+    report(res)
 }
 
 #[cfg(test)]

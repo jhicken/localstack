@@ -9,7 +9,16 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use std::os::fd::{AsRawFd, OwnedFd};
+use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, watch};
+
+/// How to learn that a script exited.
+pub(crate) enum Reap {
+    Child(tokio::process::Child),
+    /// A child inherited from the previous daemon image.
+    Pid(i32),
+}
 
 const KILL_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -96,7 +105,7 @@ impl Sup {
     // ================================================================ process
 
     pub(crate) async fn process_start(self: &Arc<Self>, name: &str, gen: u64) -> Result<(), String> {
-        let Some((cfg, logs, running)) = self.with(name, Some(gen), |m| (m.cfg.clone(), m.logs.clone(), m.rt.stdin.is_some() && m.rt.status == "running")) else {
+        let Some((cfg, running)) = self.with(name, Some(gen), |m| (m.cfg.clone(), m.rt.stdin.is_some() && m.rt.status == "running")) else {
             return Err("service was replaced".into());
         };
         if running {
@@ -148,47 +157,98 @@ impl Sup {
                 return Err(msg);
             }
         };
-        let pid = child.id().map(|p| p as i32);
+        let pid = child.id().map(|p| p as i32).unwrap_or(0);
+        let fds = (|| {
+            Some((
+                child.stdin.take()?.into_owned_fd().ok()?,
+                child.stdout.take()?.into_owned_fd().ok()?,
+                child.stderr.take()?.into_owned_fd().ok()?,
+            ))
+        })();
+        let Some((i, o, e)) = fds else {
+            let _ = child.start_kill();
+            return self.fail(name, gen, "could not set up the process pipes");
+        };
+        self.process_attach(name, gen, pid, now_ms(), [i, o, e], Reap::Child(child));
+        Ok(())
+    }
+
+    /// Wire up a running script: stdin writer, log pumps and the exit watcher.
+    /// Used for fresh spawns and for scripts handed over by the previous daemon image (see `handoff`).
+    pub(crate) fn process_attach(self: &Arc<Self>, name: &str, gen: u64, pid: i32, started_at: i64, fds: [OwnedFd; 3], reap: Reap) {
+        let Some(logs) = self.with(name, Some(gen), |m| m.logs.clone()) else { return };
+        let raw = [fds[0].as_raw_fd(), fds[1].as_raw_fd(), fds[2].as_raw_fd()];
+        let [fin, fout, ferr] = fds;
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut stdin = child.stdin.take().unwrap();
-        tokio::spawn(async move {
-            while let Some(d) = rx.recv().await {
-                if stdin.write_all(&d).await.is_err() || stdin.flush().await.is_err() {
-                    break;
-                }
+        match pipe::Sender::from_owned_fd(fin) {
+            Ok(mut stdin) => {
+                tokio::spawn(async move {
+                    while let Some(d) = rx.recv().await {
+                        if stdin.write_all(&d).await.is_err() || stdin.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
             }
-        });
+            Err(e) => self.system_log(name, &format!("stdin unavailable: {e}")),
+        }
         let (exit_tx, exit_rx) = watch::channel(false);
         self.with(name, Some(gen), |m| {
-            m.rt.pid = pid;
-            m.rt.started_at = Some(now_ms());
+            m.rt.pid = Some(pid);
+            m.rt.started_at = Some(started_at);
             m.rt.stdin = Some(tx);
             m.rt.exited = Some(exit_rx);
+            m.rt.pipes = Some(raw);
             self.set_status(m, "running");
         });
         self.write_state();
-        let r1 = tokio::spawn(pump(child.stdout.take().unwrap(), logs.clone(), "stdout", None));
-        let r2 = tokio::spawn(pump(child.stderr.take().unwrap(), logs.clone(), "stderr", None));
+        let pump_fd = |fd: OwnedFd, stream: &'static str| match pipe::Receiver::from_owned_fd(fd) {
+            Ok(r) => tokio::spawn(pump(r, logs.clone(), stream, None)),
+            Err(_) => tokio::spawn(async {}),
+        };
+        let r1 = pump_fd(fout, "stdout");
+        let r2 = pump_fd(ferr, "stderr");
         let sup = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
-            let status = child.wait().await;
+            let status: Option<(Option<i32>, Option<i32>)> = match reap {
+                Reap::Child(mut child) => child.wait().await.ok().map(|s| (s.code(), s.signal())),
+                Reap::Pid(pid) => {
+                    // Not a tokio child (inherited across exec): block a plain thread on waitpid.
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let mut st = 0;
+                        let r = loop {
+                            let r = unsafe { libc::waitpid(pid, &mut st, 0) };
+                            if r != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                                break r;
+                            }
+                        };
+                        let _ = tx.send((r == pid).then(|| {
+                            if libc::WIFSIGNALED(st) {
+                                (None, Some(libc::WTERMSIG(st)))
+                            } else {
+                                (Some(libc::WEXITSTATUS(st)), None)
+                            }
+                        }));
+                    });
+                    rx.await.ok().flatten()
+                }
+            };
             // Let the pipes drain (bounded: a backgrounded grandchild may keep them open).
             let _ = tokio::time::timeout(Duration::from_millis(300), async {
                 let _ = r1.await;
                 let _ = r2.await;
             })
             .await;
-            let (code, sig) = match &status {
-                Ok(s) => (s.code(), s.signal()),
-                Err(_) => (None, None),
-            };
+            let (code, sig) = status.unwrap_or((None, None));
             let expected = sup
                 .with(&name, Some(gen), |m| {
                     let expected = m.rt.stopping;
                     m.rt.exit_code = code;
                     m.rt.pid = None;
                     m.rt.stdin = None;
+                    m.rt.pipes = None;
                     let how = match (code, sig) {
                         (_, Some(s)) => signal_name(s),
                         (Some(c), _) => format!("code {c}"),
@@ -203,7 +263,6 @@ impl Sup {
             sup.write_state();
             sup.on_exit(&name, code, expected);
         });
-        Ok(())
     }
 
     pub(crate) async fn process_stop(self: &Arc<Self>, name: &str) {
@@ -458,6 +517,7 @@ impl Sup {
                 Some("unhealthy") => Some("unhealthy"),
                 _ => None,
             };
+            m.rt.native_health_reason = (m.rt.native_health == Some("unhealthy")).then(|| docker_health_reason(st));
             if state == "running" || state == "restarting" {
                 if let Some(t) = st["StartedAt"].as_str().and_then(crate::paths::parse_iso) {
                     m.rt.started_at = Some(t);
@@ -615,9 +675,9 @@ impl Sup {
                 .iter()
                 .filter_map(|c| Some((c["Id"].as_str()?.to_string(), c.pointer("/Labels/com.docker.compose.service")?.as_str()?.to_string())))
                 .collect();
-            let unhealthy = rows.iter().any(|c| c["Status"].as_str().is_some_and(|s| s.contains("(unhealthy)")))
-                || (!running.is_empty() && running.len() < rows.len());
-            m.rt.native_health = if running.is_empty() { None } else if unhealthy { Some("unhealthy") } else { Some("healthy") };
+            let problems = compose_problems(&rows);
+            m.rt.native_health = if running.is_empty() { None } else if problems.is_empty() { Some("healthy") } else { Some("unhealthy") };
+            m.rt.native_health_reason = (!running.is_empty() && !problems.is_empty()).then(|| problems.join("; "));
             let was_running = m.rt.status == "running";
             if !running.is_empty() {
                 if was_running {
@@ -667,6 +727,46 @@ fn compose_match(c: &Value, file: &str, canon: &str, project: Option<&str>) -> b
 }
 
 /// "Exited (137) 2 minutes ago" -> 137
+/// The last failing Docker HEALTHCHECK output, e.g. "health check failing: curl: (7) Failed to connect".
+fn docker_health_reason(state: &Value) -> String {
+    let out = state
+        .pointer("/Health/Log")
+        .and_then(|l| l.as_array())
+        .and_then(|l| l.iter().rev().find(|e| e["ExitCode"].as_i64() != Some(0)))
+        .and_then(|e| e["Output"].as_str())
+        .map(|o| o.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string())
+        .unwrap_or_default();
+    let streak = state.pointer("/Health/FailingStreak").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut r = "health check failing".to_string();
+    if streak > 1 {
+        r.push_str(&format!(" ({streak} times in a row)"));
+    }
+    if !out.is_empty() {
+        r.push_str(": ");
+        r.push_str(&out.chars().take(160).collect::<String>());
+    }
+    r
+}
+
+/// What's wrong with a compose project's containers. Containers that exited 0 are finished one-off jobs
+/// (migrations, seeders), not problems.
+fn compose_problems(rows: &[&Value]) -> Vec<String> {
+    let mut out = vec![];
+    for c in rows {
+        let name = c.pointer("/Labels/com.docker.compose.service").and_then(|v| v.as_str()).unwrap_or("container");
+        let status = c["Status"].as_str().unwrap_or("");
+        match c["State"].as_str().unwrap_or("") {
+            "running" if status.contains("(unhealthy)") => out.push(format!("{name}: health check failing")),
+            "restarting" => out.push(format!("{name} keeps restarting")),
+            "exited" | "dead" if exit_code_of(c) != 0 => out.push(format!("{name} exited with code {}", exit_code_of(c))),
+            "dead" => out.push(format!("{name} is dead")),
+            "paused" => out.push(format!("{name} is paused")),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn exit_code_of(c: &Value) -> i32 {
     c["Status"]
         .as_str()
@@ -725,6 +825,20 @@ mod tests {
         assert!(compose_match(&c, "/a/override.yml", "", None));
         assert!(!compose_match(&c, "/b/docker-compose.yml", "", None));
         assert!(compose_match(&c, "/zzz", "", Some("demo")));
+    }
+
+    #[test]
+    fn compose_problems_ignore_finished_jobs() {
+        let c = |svc: &str, state: &str, status: &str| serde_json::json!({"State": state, "Status": status, "Labels": {"com.docker.compose.service": svc}});
+        let rows = [
+            c("api", "running", "Up 2 hours (healthy)"),
+            c("seed", "exited", "Exited (0) 2 hours ago"),
+            c("migrate", "exited", "Exited (1) 2 hours ago"),
+            c("worker", "running", "Up 1 hour (unhealthy)"),
+        ];
+        let refs: Vec<&Value> = rows.iter().collect();
+        assert_eq!(compose_problems(&refs), vec!["migrate exited with code 1", "worker: health check failing"]);
+        assert!(compose_problems(&refs[..2]).is_empty());
     }
 
     #[test]
