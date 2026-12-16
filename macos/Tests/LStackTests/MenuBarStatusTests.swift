@@ -16,37 +16,39 @@ final class MenuBarStatusTests: XCTestCase {
         """)
     }
 
-    func testEveryNonRunningLocalStateWarns() throws {
-        for state in ["stopped", "crashed", "errored", "starting", "stopping"] {
-            let services = try [service(), service(status: state)]
-            let status = MenuBarStatus(connected: true, localName: nil, services: services, machines: [])
-
-            XCTAssertEqual(status.symbol, "exclamationmark.triangle.fill", state)
-            XCTAssertTrue(status.summary.contains("This Mac: 1 of 2 running"), state)
+    func testOnlyProblemStatesWarn() throws {
+        for (state, warns) in [("crashed", true), ("errored", true), ("stopped", false), ("starting", false), ("stopping", false)] {
+            let local = try MenuBarStatus(connected: true, localName: nil, services: [service(), service(status: state)], machines: [])
+            let remote = try MenuBarStatus(connected: true, localName: nil, services: [], machines: [
+                Machine(name: "Studio", status: "online", services: [service(status: state)])
+            ])
+            for status in [local, remote] {
+                XCTAssertEqual(status.symbol, warns ? "exclamationmark.triangle.fill" : "square.stack.3d.up.fill", state)
+            }
+            XCTAssertTrue(local.summary.contains("This Mac: 1 of 2 running"), state)
+            XCTAssertTrue(remote.summary.contains("Studio: 0 of 1 running"), state)
+            XCTAssertEqual(remote.summary.contains("• service on Studio: \(state)"), warns, state)
         }
     }
 
-    func testEveryNonRunningRemoteStateWarns() throws {
-        for state in ["stopped", "crashed", "errored", "starting", "stopping"] {
-            let machines = try [Machine(name: "Studio", status: "online", services: [service(status: state)])]
-            let status = MenuBarStatus(connected: true, localName: nil, services: [], machines: machines)
+    func testStoppedServicesThatShouldRunWarn() throws {
+        let stopped = try MenuBarStatus(connected: true, localName: "MacBook", services: [service(status: "stopped", autostart: true)], machines: [])
+        XCTAssertEqual(stopped.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(stopped.summary.contains("• service on MacBook: not running (starts at boot)"))
 
-            XCTAssertEqual(status.symbol, "exclamationmark.triangle.fill", state)
-            XCTAssertTrue(status.summary.contains("Studio: 0 of 1 running"), state)
-        }
+        let unhealthy = try MenuBarStatus(connected: true, localName: nil, services: [service(health: "unhealthy")], machines: [])
+        XCTAssertEqual(unhealthy.symbol, "exclamationmark.triangle.fill")
+        XCTAssertTrue(unhealthy.summary.contains("• service on This Mac: unhealthy"))
     }
 
-    func testDiscoveredServicesAffectWarningsAndTotals() throws {
+    func testIntentionallyStoppedServicesDoNotWarn() throws {
         let services = try [service(), service(status: "stopped", parent: "docker")]
-        let local = MenuBarStatus(connected: true, localName: nil, services: services, machines: [])
-        let remote = MenuBarStatus(connected: true, localName: nil, services: [], machines: [
+        let status = MenuBarStatus(connected: true, localName: nil, services: [], machines: [
             Machine(name: "Studio", status: "online", services: services)
         ])
-
-        for status in [local, remote] {
-            XCTAssertEqual(status.symbol, "exclamationmark.triangle.fill")
-            XCTAssertTrue(status.summary.contains("1 of 2 services running"))
-        }
+        XCTAssertEqual(status.symbol, "square.stack.3d.up.fill")
+        XCTAssertTrue(status.summary.hasPrefix("LStack: nothing needs attention\n1 of 2 services running"))
+        XCTAssertFalse(status.summary.contains("Needs attention"))
     }
 
     func testUnavailableMachinesWarnWithoutCountingCachedServices() throws {
@@ -110,11 +112,11 @@ final class MenuBarStatusTests: XCTestCase {
         XCTAssertFalse(recovered.summary.contains("on reporting Macs"))
     }
 
-    private func service(status: String = "running", parent: String? = nil) throws -> ServiceState {
+    private func service(status: String = "running", parent: String? = nil, autostart: Bool = false, health: String = "none") throws -> ServiceState {
         var service = try JSONDecoder().decode(ServiceState.self, from: Data("""
         {
-            "name": "service", "type": "process", "autostart": false, "tags": [],
-            "status": "\(status)", "health": "none", "restarts": 0,
+            "name": "service", "type": "process", "autostart": \(autostart), "tags": [],
+            "status": "\(status)", "health": "\(health)", "restarts": 0,
             "config": { "name": "service", "type": "process" }
         }
         """.utf8))
