@@ -73,7 +73,7 @@ RUNTIME=(--options runtime)
 codesign --force --sign "$SIGN" "${KEYCHAIN[@]+"${KEYCHAIN[@]}"}" "${RUNTIME[@]}" --identifier dev.lstack.cli "$APP/Contents/Helpers/lstack"
 codesign --force --sign "$SIGN" "${KEYCHAIN[@]+"${KEYCHAIN[@]}"}" "${RUNTIME[@]}" "$APP"
 codesign --verify --strict "$APP"
-echo "  signed: $(codesign -d -r- "$APP" 2>&1 | sed -n 's/^# designated => //p')"
+echo "  signed: $(codesign -d -r- "$APP" 2>&1 | sed -n 's/^#* *designated => //p')"
 
 echo "✓ $APP  ($(du -sh "$APP" | cut -f1))"
 if [[ $LOCAL == 0 ]]; then
