@@ -65,8 +65,8 @@ struct UpdateRelease: Equatable, Sendable {
 }
 
 /// Checks GitHub for new LStack releases and installs them in place: download, verify the checksum and that
-/// the new app is signed by the same certificate as this one, swap the bundle, relaunch. The daemon keeps
-/// running across the swap (see `AppStore.launch`, which offers a restart only when the protocol changed).
+/// the new app is signed by the same certificate as this one, swap the bundle, relaunch. The relaunched app
+/// then restarts the daemon, whose binary was replaced (see `AppStore.restartReplacedDaemon`).
 @MainActor
 @Observable
 final class Updater {

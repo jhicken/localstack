@@ -605,9 +605,21 @@ final class AppStore {
         if holdingForDiskAccess {
             watchDiskAccess()
         } else if onboarded {
+            if await restartReplacedDaemon() { return false }
             offerDaemonRestart()
         }
         return !onboarded
+    }
+
+    /// After an app update the old daemon keeps running from a binary that's gone, and macOS no longer
+    /// gives it (or the scripts it starts) LStack's Full Disk Access. Restart it without asking; the new
+    /// daemon starts the scripts that were running again and leaves containers alone.
+    private func restartReplacedDaemon() async -> Bool {
+        guard let d = setup?.daemon, d.running, d.replaced == true else { return false }
+        let old = d.version
+        await restartDaemonNow()
+        flash("Updated the background service\(old.map { " from v\($0)" } ?? "") — scripts were restarted")
+        return true
     }
 
     /// Run `lstack setup …` and refresh status. Returns an error message on failure.
@@ -729,7 +741,7 @@ final class AppStore {
         let pid = setup?.daemon.pid
         if held { _ = await Helper.run(["setup", "repair", "--quiet"]) }
         await refreshSetup()
-        if daemonOutdated != nil {
+        if daemonOutdated != nil || setup?.daemon.replaced == true {
             await restartDaemonNow()
             flash("Full Disk Access granted — restarted the background service and its scripts")
         } else if setup?.daemon.pid != nil, setup?.daemon.pid != pid {

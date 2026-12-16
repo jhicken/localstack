@@ -143,6 +143,9 @@ struct SetupStatus: Codable, Sendable {
         /// The daemon is running an older binary than this app (e.g. after an in-place update).
         let stale: Bool?
         let staleReason: String?
+        /// The daemon's binary was replaced (an app update) since it started. macOS stops honoring
+        /// LStack's Full Disk Access for such a process, so it has to restart.
+        let replaced: Bool?
     }
     let version: String
     let bin: String

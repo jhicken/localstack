@@ -276,8 +276,26 @@ pub fn status_json() -> serde_json::Value {
             "bin": info.as_ref().filter(|_| alive).and_then(|i| i.bin.clone()),
             "stale": stale.is_some(),
             "staleReason": stale,
+            "replaced": info.as_ref().filter(|_| alive).is_some_and(|i| daemon_replaced(i, &me)),
         }
     })
+}
+
+/// The running daemon was started from this binary's path, but the file has since been replaced (an app
+/// update). macOS no longer matches such a process to LStack's privacy grants, so scripts it starts lose
+/// Full Disk Access; it needs a restart. Daemons running from another copy (dev builds) aren't affected.
+pub fn daemon_replaced(i: &crate::types::DaemonInfo, me: &Path) -> bool {
+    let Some(bin) = i.bin.as_deref().map(PathBuf::from) else { return false };
+    if canon(&bin) != canon(me) {
+        return false;
+    }
+    if i.version != paths::VERSION {
+        return true;
+    }
+    let modified = std::fs::metadata(&bin).and_then(|m| m.modified()).ok();
+    modified
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|m| m.as_millis() as i64 > i.started_at + 2_000)
 }
 
 /// Why the running daemon can't be used by this build, if it can't: it predates (or is below) the
@@ -454,5 +472,20 @@ mod tests {
         assert!(daemon_stale(&info("0.9.0", 0)).is_some());
         assert!(daemon_stale(&info("0.1.0", paths::MIN_DAEMON_PROTOCOL)).is_none());
         assert!(!daemon_upgradable(&info("0.1.0", paths::PROTOCOL)));
+    }
+
+    #[test]
+    fn daemon_replaced_only_for_this_binary() {
+        let me = std::env::current_exe().unwrap();
+        let mut i = info(paths::VERSION, paths::PROTOCOL);
+        i.bin = Some(me.to_string_lossy().into());
+        i.started_at = i64::MAX / 2;
+        assert!(!daemon_replaced(&i, &me), "same version, unchanged binary");
+        i.started_at = 0;
+        assert!(daemon_replaced(&i, &me), "binary modified after start");
+        i.started_at = i64::MAX / 2;
+        i.version = "0.0.1".into();
+        assert!(daemon_replaced(&i, &me), "older version at the same path");
+        assert!(!daemon_replaced(&i, Path::new("/elsewhere/lstack")), "different copy");
     }
 }
