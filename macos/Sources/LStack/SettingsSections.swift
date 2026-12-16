@@ -1022,6 +1022,17 @@ struct MonitoringSettings: View {
                     ))
                     .toggleStyle(.switch).labelsHidden()
                 }
+                if store.settings?.dockerMonitorOnly != nil {
+                    Divider().padding(.leading, 52)
+                    SetupRow(icon: "eye", tint: .teal, title: "Only monitor Docker containers",
+                             detail: "Docker (or whatever runs your containers) decides when they restart, through its restart policies. LStack watches them and picks them back up when they come back, but won't restart a container that exits or start one at boot. Start, Stop and Restart still work when you press them.") {
+                        Toggle("", isOn: Binding(
+                            get: { store.settings?.dockerMonitorOnly ?? true },
+                            set: { on in Task { error = await store.updateSettings(["dockerMonitorOnly": on]) } }
+                        ))
+                        .toggleStyle(.switch).labelsHidden()
+                    }
+                }
             }
             if let note { Label(note, systemImage: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(.green) }
             ErrorText(text: error)

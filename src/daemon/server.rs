@@ -873,6 +873,9 @@ async fn settings_update(body: Bytes) -> Res {
     if let Some(on) = v.get("dockerContainers").and_then(Value::as_bool) {
         s.docker_containers = on;
     }
+    if let Some(on) = v.get("dockerMonitorOnly").and_then(Value::as_bool) {
+        s.docker_monitor_only = on;
+    }
     if let Some(t) = v.get("terminal").and_then(Value::as_str) {
         if !t.is_empty() && !super::terminal::is_known(t) {
             return Err(ApiErr(400, format!("unknown terminal {t:?} (terminal, iterm, cmux, ghostty, herdr)")));

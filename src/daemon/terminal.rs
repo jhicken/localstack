@@ -21,6 +21,9 @@ pub struct Settings {
     pub docker_sync: bool,
     /// List the Docker engine's containers under the Docker service (see `containers.rs`). On by default.
     pub docker_containers: bool,
+    /// Leave Docker's containers to Docker (or whatever runs them): never restart or autostart docker/compose
+    /// services, only watch them. On by default.
+    pub docker_monitor_only: bool,
 }
 
 impl Default for Settings {
@@ -32,6 +35,7 @@ impl Default for Settings {
             onepassword: OnePassword::default(),
             docker_sync: false,
             docker_containers: true,
+            docker_monitor_only: true,
         }
     }
 }
@@ -178,6 +182,7 @@ pub fn status() -> Value {
         "processes": settings.processes,
         "onepassword": settings.onepassword,
         "dockerContainers": settings.docker_containers,
+        "dockerMonitorOnly": settings.docker_monitor_only,
     })
 }
 
@@ -423,5 +428,11 @@ mod tests {
         assert_eq!(shell_quote("my app"), "'my app'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(applescript_str(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
+
+    #[test]
+    fn existing_settings_become_monitor_only() {
+        let s: Settings = serde_json::from_str(r#"{"dockerSync": true, "dockerContainers": false}"#).unwrap();
+        assert!(s.docker_monitor_only);
     }
 }

@@ -720,6 +720,8 @@ struct DaemonSettings: Decodable, Equatable {
     var onepassword: OnePasswordSettings?
     /// List the Docker engine's containers under the Docker service (nil from daemons that predate it).
     var dockerContainers: Bool?
+    /// Leave restarts to Docker; LStack only watches containers (nil from daemons that predate it).
+    var dockerMonitorOnly: Bool?
 }
 
 struct CmuxStatus: Decodable, Equatable {

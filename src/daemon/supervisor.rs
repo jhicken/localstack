@@ -388,7 +388,7 @@ impl Sup {
             .lock()
             .services
             .values()
-            .filter(|m| (m.cfg.autostart() || (m.cfg.kind == "process" && resume.contains(&m.cfg.name))) && m.rt.status != "running")
+            .filter(|m| ((m.cfg.autostart() && !monitor_only(&m.cfg)) || (m.cfg.kind == "process" && resume.contains(&m.cfg.name))) && m.rt.status != "running")
             .map(|m| (m.cfg.name.clone(), if resume.contains(&m.cfg.name) { 0 } else { m.cfg.start_delay_secs() }))
             .collect();
         for (name, delay) in auto {
@@ -988,7 +988,7 @@ impl Sup {
         Err(msg.to_string())
     }
 
-    /// The workload stopped. Applies the restart policy.
+    /// The workload stopped. Applies the restart policy (not to monitor-only containers).
     pub fn on_exit(self: &Arc<Self>, name: &str, code: Option<i32>, expected: bool) {
         self.with(name, None, |m| {
             if let Some(h) = m.health_task.take() {
@@ -996,6 +996,10 @@ impl Sup {
             }
             m.metrics = None;
             if expected || !m.want_running {
+                return;
+            }
+            if monitor_only(&m.cfg) {
+                m.sys("stopped; monitor-only, so LStack leaves restarting it to Docker");
                 return;
             }
             let policy = m.cfg.restart.as_deref().unwrap_or("on-failure");
@@ -1490,6 +1494,11 @@ pub fn kill_group(pid: i32, sig: i32) {
             libc::kill(pid, sig);
         }
     }
+}
+
+/// Docker/compose services LStack only watches: Docker's own restart policies decide whether they run.
+fn monitor_only(cfg: &ServiceConfig) -> bool {
+    matches!(cfg.kind.as_str(), "docker" | "compose") && super::terminal::load().docker_monitor_only
 }
 
 #[cfg(test)]

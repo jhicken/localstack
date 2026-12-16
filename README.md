@@ -111,6 +111,7 @@ lstack add stack -t compose --file ~/code/app/docker-compose.yml -a
 lstack docker ls                 # every container in Docker Desktop, and whether LStack manages it
 lstack docker sync               # register every container now; drops ones no longer in `docker ps -a`
 lstack docker sync on            # ...and keep doing it automatically (new containers appear, destroyed ones go away)
+lstack docker monitor-only off   # let LStack restart/autostart containers (default on: Docker's restart policies decide)
 lstack docker import db cache    # or adopt just some, by container name / compose project
 lstack add web --health-url http://localhost:3000/health -- npm start
 lstack add app -a -- 'cd ~/code/app && PORT=3000 bun run dev'        # cd/env are split out automatically
@@ -446,7 +447,7 @@ secrets: [GITHUB_TOKEN]  # from the secret store
 autostart: true          # start at login / daemon boot
 startDelay: 30           # optional: seconds to wait before that automatic start
 waitForDocker: true      # optional: don't start until the Docker engine is up
-restart: on-failure      # always | on-failure | never
+restart: on-failure      # always | on-failure | never (containers: see monitor-only below)
 maxRestarts: 10
 healthcheck: { type: http, url: http://localhost:3000/health, interval: 10 }
 ```
@@ -487,6 +488,7 @@ autostart: true
 - **Machine load.** The top of the menu bar panel shows whole-Mac CPU and memory with ~15 minutes of sparkline history. Each is split into **LStack** (your services) and **Other** (every other app), so you can tell when the machine itself is overloaded. The same data is at `GET /api/system`. Machine CPU is a share of all cores, while per-service CPU is a share of one core, as in Activity Monitor.
 - **Start delay.** `startDelay: <seconds>` (Start delay in the editor, `lstack add --start-delay`) holds back a service's automatic start at login or daemon boot, for example so Docker is up before the scripts that need it. It is off by default. While it waits the menu bar shows **START IN Ns** with a stop button, and `lstack ls` and `lstack top` show `starts in Ns`. Starting the service yourself skips the wait and stopping it cancels the start. Crash-loop restarts, and scripts that come back after a daemon restart, aren't delayed.
 - **Wait for Docker.** `waitForDocker: true` (Wait for Docker in the editor, `lstack add --wait-for-docker`) keeps a script from starting until the Docker engine answers, whenever it starts: at login, after a crash, or when you start it. Until then it shows as starting, with "waiting for the Docker engine to start…" in its log, and Stop cancels the wait. After 10 minutes it gives up and the restart policy applies. Docker and compose services already wait this way. It runs after any start delay.
+- **Docker containers are only monitored.** By default LStack leaves Docker (or Compose, OrbStack, whatever runs your containers) in charge of them: a docker or compose service that exits isn't restarted by LStack, and `autostart` doesn't start one at boot. Use Docker's restart policies (`restart: unless-stopped`) for that. LStack still shows their status, logs and metrics, and picks them back up within about 10 seconds when Docker brings them back. Start, Stop and Restart still work when you press them. To let LStack restart and autostart containers with the `restart`/`maxRestarts` policy as it does scripts, turn off **Settings → Monitoring → Only monitor Docker containers**, or run `lstack docker monitor-only off` (`dockerMonitorOnly` in `settings.json`).
 - **Crash loops.** Crashed scripts restart with exponential backoff (1 s → 30 s, up to `maxRestarts`). While a script waits to restart, the menu bar shows **RESTART IN Ns** with a red stop button. `lstack ls` and `lstack top` show `restarting Ns`. Stopping it cancels the pending restart, and stop waits for a start that's already in progress.
 - **Terminal app.** Dashboard, Attach and Shell open in the app chosen under **Settings → Terminal app** (or `lstack terminal <id>`): Terminal, iTerm, cmux, Ghostty or Herdr (a new tab in the Herdr desktop app, via its `herdr-app` CLI). macOS asks once to allow LStack to control iTerm or Terminal.
 - **cmux.** By default, cmux only accepts commands from processes started inside cmux, so the daemon gets "Access denied". When that happens, the menu bar offers **Allow LStack** or **Use Terminal**. You'll find the same switch under **Settings → cmux access**, and in the CLI as `lstack terminal cmux --fix`. Allowing it backs up `~/.config/cmux/cmux.json`, switches `automation.socketControlMode` to `password` with a random password kept in LStack's secret store, and reloads cmux. You can change or undo this anytime in cmux's settings.

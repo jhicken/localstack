@@ -31,6 +31,7 @@ fn help() -> String {
   lstack docker sync [on|off|status]   register every container now (and drop ones that are gone);
                                  `on` keeps doing it automatically
   lstack docker containers [on|off] [-m <machine>]   list the Docker engine's containers under the Docker service
+  lstack docker monitor-only [on|off]   leave restarts to Docker (on, default) or let LStack restart and autostart containers
   lstack setup [--cli] [--login] [--app <path>]   install the CLI + start at login
   lstack setup status|repair [--keep-daemon]|uninstall
   lstack remote [on|off|passwd|share|status]   web dashboard for other machines (see below)
@@ -1021,7 +1022,25 @@ fn cmd_docker(args: &[String]) -> R {
             println!("docker containers on {machine}: {}", if v["dockerContainers"].as_bool() == Some(true) { c::green("shown") } else { c::dim("hidden") });
             Ok(())
         }
-        _ => Err("usage: lstack docker ls | import <name…> | sync [on|off|status] | containers [on|off|status]".into()),
+        "monitor-only" => {
+            let on = match rest.first().map(String::as_str) {
+                None | Some("status") => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(_) => return Err("usage: lstack docker monitor-only [on|off|status]".into()),
+            };
+            let v: serde_json::Value = match on {
+                Some(on) => cl.req("PUT", "/api/settings", Some(serde_json::json!({ "dockerMonitorOnly": on })))?,
+                None => cl.req("GET", "/api/settings", None)?,
+            };
+            if v["dockerMonitorOnly"].as_bool() == Some(false) {
+                println!("docker monitor-only: {} (LStack restarts crashed containers and starts autostart ones at boot)", c::dim("off"));
+            } else {
+                println!("docker monitor-only: {} (Docker's restart policies decide; LStack only watches)", c::green("on"));
+            }
+            Ok(())
+        }
+        _ => Err("usage: lstack docker ls | import <name…> | sync [on|off|status] | containers [on|off|status] | monitor-only [on|off|status]".into()),
     }
 }
 
