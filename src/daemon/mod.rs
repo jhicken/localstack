@@ -12,6 +12,7 @@ pub mod forwards;
 pub mod handoff;
 pub mod link;
 pub mod heartbeat;
+pub mod paasalong;
 pub mod peers;
 pub mod secretshare;
 pub mod logs;

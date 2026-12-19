@@ -486,11 +486,11 @@
   function machHead(i, count) {
     const st = i.status || "offline";
     const tip = [i.hostname, i.version && `v${i.version}`, i.address || i.url, i.fingerprint && `key ${i.fingerprint}`, !i.local && st !== "online" && i.lastSeen ? `last seen ${ago(i.lastSeen)}` : ""].filter(Boolean).join(" · ");
-    const sub = i.local ? "this machine" : st === "repair" ? "pair again" : st !== "online" ? st : "";
+    const sub = i.local ? "this machine" : st === "repair" ? "pair again" : st !== "online" ? st : i.kind === "paasalong" ? (i.relayedBy ? `Paasalong via ${i.relayedBy}` : "Paasalong") : "";
     const ro = !i.local && st === "online" && !i.allowControl ? '<span class="badge ro" title="That Mac lets this one view, not start/stop">view only</span>' : "";
     const err = !i.local && st !== "online" && i.error ? `<div class="m-err">${esc(i.error)}</div>` : "";
     const open = !S.collapsed.has(`m:${i.local ? "" : i.name}`);
-    return `<div class="mach" data-toggle="m:${esc(i.local ? "" : i.name)}" title="${esc(tip)}">${chev(open)}<span class="mdot ${esc(st)}"></span><b>${esc(i.name)}</b>${sub ? `<span class="m-sub">${esc(sub)}</span>` : ""}${ro}<span class="m-n">${count}</span></div>${err}`;
+    return `<div class="mach" data-toggle="m:${esc(i.local ? "" : i.name)}" title="${esc(tip)}">${chev(open)}<span class="mdot ${esc(st)}"></span><b>${esc(i.displayName || i.name)}</b>${sub ? `<span class="m-sub">${esc(sub)}</span>` : ""}${ro}<span class="m-n">${count}</span></div>${err}`;
   }
 
   // Whole-machine load, laid out like a service row: CPU and memory now, sparklines of the last minutes.
@@ -730,22 +730,29 @@
       <div class="d-head">
         <div class="d-icon machine">${ICONS.machine}</div>
         <div class="d-title">
-          <h2>${esc(i.name)} <span class="pill ${st === "online" ? "running" : "stopped"}">${esc(i.local ? "this machine" : st)}</span></h2>
-          <div class="sub">${esc([i.hostname, i.version && `LStack ${i.version}`, !i.local && i.url].filter(Boolean).join(" · "))}</div>
+          <h2>${esc(i.displayName || i.name)} <span class="pill ${st === "online" ? "running" : "stopped"}">${esc(i.local ? "this machine" : st)}</span></h2>
+          <div class="sub">${esc([i.hostname, i.version && `${i.kind === "paasalong" ? "Paasalong" : "LStack"} ${i.version}`, !i.local && i.url, i.relayedBy && `passed along by ${i.relayedBy}`].filter(Boolean).join(" · "))}</div>
         </div>
       </div>
       <div class="tiles" id="mtiles"></div>
-      <div class="card-h"><span class="t">Whole machine · last ${Math.round((SYS_HISTORY * 3) / 60)} min</span>
-        <span class="legend"><span class="sw all"></span>all processes <span class="sw ls"></span>LStack services</span></div>
+      <div class="card-h"><span class="t" id="mchartt"></span>
+        <span class="legend"><span id="mlegall"><span class="sw all"></span>all processes </span><span class="sw ls"></span>LStack services
+          <label class="sonly" title="Hide the whole-machine series and scale the charts to LStack's services alone"><input type="checkbox" id="msonly"> services only</label></span></div>
       <div class="charts">
         <div class="card"><div class="card-h"><span class="t">CPU</span><span class="val" id="mcpuv"></span></div><div class="chart-wrap"><div class="chart" id="mcpuc"></div></div></div>
         <div class="card"><div class="card-h"><span class="t">Memory</span><span class="val" id="mmemv"></span></div><div class="chart-wrap"><div class="chart" id="mmemc"></div></div></div>
       </div>
       <div id="mprocs"></div>
       <div class="card" id="msettings" hidden></div>`;
+    const only = document.getElementById("msonly");
+    only.checked = servicesOnly();
+    only.addEventListener("change", () => { localStorage.setItem("lstack.servicesOnly", only.checked ? "1" : ""); renderMachineLive(); });
     renderMachineLive();
     loadMachineSettings(i);
   }
+
+  // Machine charts: show only LStack services' usage (no whole-machine series). Remembered in this browser.
+  const servicesOnly = () => localStorage.getItem("lstack.servicesOnly") === "1";
 
   // Settings a watcher can change on a machine (this one or a paired Mac); changing them needs control.
   async function loadMachineSettings(i) {
@@ -788,11 +795,21 @@
       ["Services CPU", pct(last.lsCpu)], ["Services memory", bytes(last.lsMem)], ["Running", `${up} / ${svcs.length}`],
     ];
     document.getElementById("mtiles").innerHTML = tiles.map(([k, v]) => `<div class="tile"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join("");
-    document.getElementById("mcpuv").textContent = pct(last.cpu);
-    document.getElementById("mmemv").textContent = total && last.mem != null ? pct((last.mem / total) * 100) : bytes(last.mem);
     const range = "15m";
-    chart(document.getElementById("mcpuc"), data, "cpu", "#34d399", pct, 5, { key2: "lsCpu", color2: "#f59e0b", max: 100, range });
-    chart(document.getElementById("mmemc"), data, "mem", "#60a5fa", bytes, 1024 * 1024, { key2: "lsMem", color2: "#f59e0b", max: total, range });
+    const only = servicesOnly();
+    document.getElementById("mlegall").hidden = only;
+    document.getElementById("mchartt").textContent = `${only ? "LStack services" : "Whole machine"} · last ${Math.round((SYS_HISTORY * 3) / 60)} min`;
+    if (only) {
+      document.getElementById("mcpuv").textContent = pct(last.lsCpu);
+      document.getElementById("mmemv").textContent = bytes(last.lsMem);
+      chart(document.getElementById("mcpuc"), data, "lsCpu", "#f59e0b", pct, 1, { range });
+      chart(document.getElementById("mmemc"), data, "lsMem", "#f59e0b", bytes, 1024 * 1024, { range });
+    } else {
+      document.getElementById("mcpuv").textContent = pct(last.cpu);
+      document.getElementById("mmemv").textContent = total && last.mem != null ? pct((last.mem / total) * 100) : bytes(last.mem);
+      chart(document.getElementById("mcpuc"), data, "cpu", "#34d399", pct, 5, { key2: "lsCpu", color2: "#f59e0b", max: 100, range });
+      chart(document.getElementById("mmemc"), data, "mem", "#60a5fa", bytes, 1024 * 1024, { key2: "lsMem", color2: "#f59e0b", max: total, range });
+    }
     const pe = document.getElementById("mprocs");
     if (!pe.querySelector(":active")) pe.innerHTML = m ? procPanel(S.machines.get(m)?.processes) : procPanel(S.processes, S.thresholds);
   }

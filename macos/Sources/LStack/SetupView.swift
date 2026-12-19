@@ -86,6 +86,8 @@ struct SetupView: View {
                 SecretsSettings()
             } else if tab == .machines {
                 MachinesSettings()
+            } else if tab == .paasalong {
+                PaasalongSettings()
             } else if tab == .security {
                 SecuritySettings()
             } else if tab == .monitoring {

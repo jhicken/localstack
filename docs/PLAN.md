@@ -102,6 +102,15 @@ One trustworthy place on your Mac to **define, start, watch, and talk to** every
 | Touch ID approvals | Secure Enclave P-256 key (LStack.app, `.userPresence`), TOFU registration, rekey signed by the old key. Approved spec per secret-holding service (config minus cosmetic fields + grants with HMAC'd value digests) stored in the vault. `env_for` withholds secrets on mismatch; restart pre-checks so a running service isn't taken down; approve signs `lstack-approval-v1\nid\nchallenge\nsubject`. Console (stdin/exec) approvals last 10 min. Open without a Developer ID: Keychain share via `/usr/bin/security`, `ps eww`, `docker inspect`, service code edits, writable app bundle. |
 | To verify by hand | Approval prompts when `op` is spawned from LStack.app (no TTY), the number of prompts per batch, whether `op signout` ends the integration session, and Environment FIFO behavior when 1Password is locked. |
 
+## Phase 1.10 — Paasalong ✅ (done)
+
+| Area | Delivered |
+|---|---|
+| Machine | A Paasalong instance shows as the pseudo-machine `paasalong` (`src/daemon/paasalong.rs`). It's polled every 5 s over its API with a `pat_` token kept write-only in `paasalong.json` (0600). Its status is mapped onto LStack's vocabulary, with metric history for sparklines and offline/unauthorized states like a peer. |
+| Proxy | `/api/machines/paasalong/services/:name` details, logs (+ SSE stream), metrics and start/stop/restart/deploy go to Paasalong. `GET/PUT/DELETE /api/paasalong` and `POST /api/paasalong/test` manage the connection. |
+| Pass along | Paired Macs get it as `<mac>-paasalong` over the link (`/peer/api/paasalong/…`). Control needs their control grant. `share` turns this off. |
+| Clients | `lstack paasalong connect|status|test|share|disconnect`. Settings → Paasalong in the app (plus a Deploy button). The web dashboard and TUI show it as a machine. The system charts (app and web) can show only LStack services' usage. |
+
 ## Phase 2 — Daily-driver polish
 
 **Interaction**

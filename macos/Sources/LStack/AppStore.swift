@@ -23,6 +23,8 @@ final class AppStore {
     var processes: [ProcInfo] = []
     /// Other Macs this one watches.
     var machines: [Machine] = []
+    /// The Paasalong connection (Settings → Paasalong).
+    var paasalong: PaasalongStatus?
     var localName: String?
     /// Set when cmux refused to open a workspace; the popover offers the fix or Terminal instead.
     var cmuxDenied: CmuxDenial?
@@ -1040,6 +1042,34 @@ final class AppStore {
             throw DaemonError.http(code, (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? "")
         }
         return data
+    }
+
+    // MARK: Paasalong
+
+    func refreshPaasalong() async {
+        paasalong = try? await client?.send("GET", "/api/paasalong", as: PaasalongStatus.self)
+    }
+
+    /// Checks the URL + token (an empty token means the saved one). Returns a note to show.
+    func testPaasalong(url: String, token: String) async throws -> String? {
+        var body: [String: Any] = ["url": url]
+        if !token.isEmpty { body["token"] = token }
+        let r = try JSONDecoder().decode(PaasalongTest.self, from: try await sendJSON("POST", "/api/paasalong/test", body))
+        return "Paasalong answers: \(r.services) service\(r.services == 1 ? "" : "s")\(r.hostname.map { " on \($0)" } ?? "")"
+    }
+
+    /// Saves the connection (the daemon checks it first). An empty token keeps the saved one.
+    func connectPaasalong(url: String, token: String, name: String, share: Bool) async throws -> String? {
+        var body: [String: Any] = ["url": url, "name": name, "share": share, "enabled": true]
+        if !token.isEmpty { body["token"] = token }
+        paasalong = try JSONDecoder().decode(PaasalongStatus.self, from: try await sendJSON("PUT", "/api/paasalong", body))
+        return "Connected — its services show up under “\(paasalong?.displayName ?? "Paasalong")” in the menu."
+    }
+
+    func disconnectPaasalong() async throws -> String? {
+        _ = try await sendJSON("DELETE", "/api/paasalong", [:])
+        await refreshPaasalong()
+        return "Disconnected; the token was deleted."
     }
 
     /// PUT /api/settings with a partial JSON object. Returns an error message, or nil.

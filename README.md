@@ -67,6 +67,7 @@ All state lives in `~/.localstack` (override with `LSTACK_HOME`):
 | `metrics.db` | SQLite resource history (7-day retention) |
 | `daemon.json` | pid / port / auth token of the running daemon (mode 0600) |
 | `remote.json` | remote dashboard settings and password hash (mode 0600) |
+| `paasalong.json` | Paasalong URL and API token (mode 0600; the token is never shown or sent anywhere else) |
 
 ## Install
 
@@ -399,9 +400,36 @@ Not supported: reverse tunnels, UDP, relays or NAT traversal. Paired Macs must r
 
 **Future: screen sharing.** The link's typed streams are built so that screen sharing can be added later as two more stream kinds, each with its own grant and a consent prompt on the shared Mac: `screen` (ScreenCaptureKit capture, VideoToolbox H.264/HEVC frames) and `input` (CGEvent injection; needs Accessibility). Those frames would use the same Noise link with no extra crypto. This isn't implemented yet.
 
+## Paasalong
+
+LStack can watch a [Paasalong](https://github.com/jhicken/paasalong) instance (a self-hosted PaaS) the way it watches another Mac. Its services show up under their own machine, `paasalong`, in the menu bar, `lstack ls`, `lstack top` and the web dashboard. You get their status, health, URLs, CPU/memory sparklines, logs (live too), and start/stop/restart. Paasalong services also get a **Deploy** button.
+
+1. On the Paasalong host, create an API token: `paasalong tokens create lstack --scope read`. Add the `write` scope if you want to start, stop, restart and deploy from LStack.
+2. Connect from **Settings → Paasalong** (URL, token, Test/Connect/Disconnect), or the CLI:
+
+```sh
+lstack paasalong connect --url http://127.0.0.1:7171 --token pat_…   # or pipe it: … --token - < token.txt
+LSTACK_PAASALONG_TOKEN=pat_… lstack paasalong connect --name "Home PaaS"
+lstack paasalong status           # state, host, services running; never the token
+lstack paasalong test             # check the saved URL/token (or --url/--token) without saving
+lstack ls -m paasalong            # its services, named project.service (project.environment.service if ambiguous)
+lstack logs blog.web@paasalong -f # name@paasalong works for logs/show/start/stop/restart/metrics
+lstack paasalong share off        # stop passing it along to paired Macs
+lstack paasalong disconnect       # forget the URL and token
+```
+
+- **Polling.** The daemon reads `GET /api/v1/services` every 5 s and `GET /api/v1/system` for the host's name, version and memory. Logs, log streams and metric history are fetched from Paasalong when you open them. LStack keeps an hour of per-service samples for the sparklines. If Paasalong can't be reached or the token is refused, the machine shows as **offline** or **unauthorized** with the reason, the same way an unreachable Mac does.
+- **Status mapping.** `running` → running/healthy, `degraded` → running/unhealthy, `deploying` → starting, `crashed` → crashed, `failed` → errored, `new`/`stopped` → stopped. CPU is % of one core, as elsewhere in LStack. The machine's CPU line uses the host's load average, because Paasalong doesn't report whole-host CPU.
+- **Passed along to paired Macs.** Macs paired with this one (Settings → Machines) see it as `<this-mac>-paasalong`, through the same encrypted link. Viewing follows the usual pairing rules. Starting and stopping needs the **control** grant on this Mac and a token with the `write` scope. Paasalong URLs aren't tunneled: loopback addresses are marked as only reachable on this Mac. Turn sharing off with `lstack paasalong share off` or the checkbox in Settings.
+- **The token** is stored only in `paasalong.json` (mode 0600). The API takes it write-only: no endpoint, event, log line or paired Mac ever sees it. Only `http://` URLs are supported for now. For a remote instance, use its LAN address or an SSH tunnel.
+
+API: `GET|PUT|DELETE /api/paasalong` (status / connect `{url, token, name, share, enabled, skipTest}` / disconnect), `POST /api/paasalong/test`. The machine routes (`/api/machines/paasalong[/services/:name[/logs|/logs/stream|/metrics|/start|/stop|/restart|/deploy]]`) work as they do for paired Macs.
+
 ## Busy processes
 
 Under each machine's services, LStack lists other processes that cross a threshold. The defaults are CPU over 10% of a core, memory over 10% of RAM, or network over 1 MB/s, with at most 15 per machine. LStack services always show, whatever their usage. You can change the thresholds in **Settings → Monitoring**, or with `PUT /api/settings {"processes": {…}}`. The same list is available from `lstack ps` and `GET /api/processes`. Only your own processes' network use and ports can be read without root.
+
+To see only what LStack runs, hide the whole-machine series. In the menu bar, click the eye on this Mac's CPU/memory card; paired machines' load rows follow the same choice. In the web dashboard, tick **services only** above a machine's charts. Each remembers the choice (app preferences / browser local storage).
 
 ### Shell environment
 

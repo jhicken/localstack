@@ -240,6 +240,128 @@ pub fn cmd_machine(args: &[String]) -> R {
     }
 }
 
+// ------------------------------------------------------------------ Paasalong
+
+fn print_paasalong(v: &Value) {
+    if v["configured"] != json!(true) {
+        println!("{}", c::dim("Not connected to Paasalong. Create a token there (paasalong tokens create lstack --scope read),"));
+        println!("{}", c::dim("then: lstack paasalong connect --url http://127.0.0.1:7171 --token pat_…   (token also via stdin or $LSTACK_PAASALONG_TOKEN)"));
+        return;
+    }
+    let st = v["status"].as_str().unwrap_or("?");
+    println!("{}  {}", c::bold(v["displayName"].as_str().unwrap_or("Paasalong")), machine_status(st));
+    let mut kv = vec![("url", v["url"].as_str().unwrap_or("").to_string())];
+    if let Some(h) = v["hostname"].as_str() {
+        kv.push(("host", format!("{h}{}", v["version"].as_str().map(|x| format!(" · Paasalong {x}")).unwrap_or_default())));
+    }
+    kv.push(("services", format!("{}/{} running", v["running"].as_u64().unwrap_or(0), v["services"].as_u64().unwrap_or(0))));
+    kv.push(("machine", format!("{} (lstack ls -m {0}; address services as <name>@{0})", v["machine"].as_str().unwrap_or("paasalong"))));
+    kv.push(("paired Macs", if v["share"] == json!(true) { "see it (control still needs their control grant)".into() } else { "don't see it".into() }));
+    kv.push(("token", if v["hasToken"] == json!(true) { "saved (write-only)".into() } else { c::red("missing") }));
+    if v["enabled"] == json!(false) {
+        kv.push(("polling", c::yellow("off")));
+    }
+    for (k, val) in kv {
+        println!("  {:<12} {val}", c::dim(k));
+    }
+    if let Some(e) = v["error"].as_str() {
+        println!("  {:<12} {}", c::dim("error"), c::red(e));
+    }
+}
+
+/// The token: `--token`, `$LSTACK_PAASALONG_TOKEN`, piped stdin, or typed (hidden).
+fn paasalong_token(a: &Args, required: bool) -> Result<Option<String>, String> {
+    if let Some(t) = a.get("token").filter(|t| *t != "-") {
+        return Ok(Some(t.to_string()));
+    }
+    if let Some(t) = std::env::var("LSTACK_PAASALONG_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
+        return Ok(Some(t.trim().to_string()));
+    }
+    if a.get("token") == Some("-") || a.has("token-stdin") || !std::io::stdin().is_terminal() {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        return Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty()));
+    }
+    if !required {
+        return Ok(None);
+    }
+    Ok(Some(read_password("Paasalong token (pat_…, hidden): ", false)?.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+pub fn cmd_paasalong(args: &[String]) -> R {
+    let a = Args::parse(
+        args,
+        &[("url", "", true), ("token", "", true), ("token-stdin", "", false), ("name", "", true), ("share", "", false), ("no-share", "", false), ("skip-test", "", false), ("json", "", false)],
+    )?;
+    let cl = client::connect(true)?;
+    let sub = a.pos.first().map(String::as_str).unwrap_or("status");
+    let v: Value = match sub {
+        "status" | "ls" => cl.req("GET", "/api/paasalong", None)?,
+        "connect" | "login" | "set" => {
+            let current: Value = cl.req("GET", "/api/paasalong", None)?;
+            let mut body = json!({ "enabled": true });
+            if let Some(u) = a.get("url").or(a.pos.get(1).map(String::as_str)) {
+                body["url"] = json!(u);
+            } else if current["configured"] != json!(true) {
+                body["url"] = json!(crate::daemon::paasalong::DEFAULT_URL);
+            }
+            // Reconnecting with the saved token is fine; a first connect needs one.
+            if let Some(t) = paasalong_token(&a, current["hasToken"] != json!(true))? {
+                body["token"] = json!(t);
+            }
+            if let Some(n) = a.get("name") {
+                body["name"] = json!(n);
+            }
+            if a.has("share") || a.has("no-share") {
+                body["share"] = json!(!a.has("no-share"));
+            }
+            if a.has("skip-test") {
+                body["skipTest"] = json!(true);
+            }
+            let r: Value = cl.req("PUT", "/api/paasalong", Some(body))?;
+            if !a.has("json") {
+                println!("{} connected to Paasalong at {}", c::green("✓"), r["url"].as_str().unwrap_or("?"));
+                println!("{}", c::dim("  Its services show up as the \"paasalong\" machine in lstack ls, the menu bar and the web dashboard."));
+            }
+            r
+        }
+        "test" | "check" => {
+            let mut body = json!({});
+            if let Some(u) = a.get("url").or(a.pos.get(1).map(String::as_str)) {
+                body["url"] = json!(u);
+            }
+            if let Some(t) = paasalong_token(&a, false)? {
+                body["token"] = json!(t);
+            }
+            let r: Value = cl.req("POST", "/api/paasalong/test", Some(body))?;
+            if !a.has("json") {
+                println!("{} {} answers: {} service(s){}", c::green("✓"), r["url"].as_str().unwrap_or("Paasalong"), r["services"].as_u64().unwrap_or(0), r["hostname"].as_str().map(|h| format!(" on {h}")).unwrap_or_default());
+            }
+            r
+        }
+        "share" => {
+            let on = match a.pos.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err("usage: lstack paasalong share on|off".into()),
+            };
+            cl.req("PUT", "/api/paasalong", Some(json!({ "share": on, "skipTest": true })))?
+        }
+        "disconnect" | "logout" | "rm" | "off" => {
+            let _: Value = cl.req("DELETE", "/api/paasalong", None)?;
+            println!("{} disconnected from Paasalong (its token was deleted here)", c::green("✓"));
+            return Ok(());
+        }
+        other => return Err(format!("unknown paasalong command {other:?} (status, connect, test, share, disconnect)")),
+    };
+    if a.has("json") {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    } else if matches!(sub, "status" | "ls" | "share") {
+        print_paasalong(&v);
+    }
+    Ok(())
+}
+
 /// "control + tunnel all" etc. from `{control, tunnel: "all" | "none" | [..]}`.
 pub fn grants_text(g: &Value) -> String {
     let tunnel = match &g["tunnel"] {

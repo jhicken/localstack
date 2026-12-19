@@ -1225,3 +1225,189 @@ esac
     d.call("PUT", "/api/settings", Some(json!({ "dockerContainers": false }))).unwrap();
     wait_until("machines hidden", 15, || !names(&d).iter().any(|n| n.starts_with("orbstack.vm.")));
 }
+
+/// A stand-in Paasalong API on 127.0.0.1: two services (`blog/web` running, `blog/worker` stopped), bearer
+/// token `pat_test`. Start/stop requests change the listed status.
+struct FakePaasalong {
+    port: u16,
+    stopped: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    hits: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakePaasalong {
+    fn start() -> FakePaasalong {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let stopped = std::sync::Arc::new(std::sync::Mutex::new(vec!["svc-worker".to_string()]));
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (st, h) = (stopped.clone(), hits.clone());
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let (st, h) = (st.clone(), h.clone());
+                std::thread::spawn(move || {
+                    let mut rd = BufReader::new(c.try_clone().unwrap());
+                    let mut first = String::new();
+                    if rd.read_line(&mut first).is_err() {
+                        return;
+                    }
+                    let (mut auth, mut len) = (String::new(), 0usize);
+                    loop {
+                        let mut l = String::new();
+                        if rd.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                            break;
+                        }
+                        let lower = l.to_ascii_lowercase();
+                        if lower.starts_with("authorization:") {
+                            auth = l["authorization:".len()..].trim().to_string();
+                        } else if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    let _ = std::io::Read::read_exact(&mut rd, &mut body);
+                    let mut parts = first.split_whitespace();
+                    let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+                    h.lock().unwrap().push(format!("{method} {path}"));
+                    let send = |c: &mut std::net::TcpStream, code: &str, ctype: &str, body: String| {
+                        let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    };
+                    if auth != "Bearer pat_test" {
+                        return send(&mut c, "401 Unauthorized", "application/json", json!({ "error": { "message": "invalid token" } }).to_string());
+                    }
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+                    let svc = |id: &str, slug: &str| {
+                        let stopped = st.lock().unwrap().contains(&id.to_string());
+                        json!({ "id": id, "slug": slug, "name": slug, "project_slug": "blog", "environment_slug": "production", "runtime": "process",
+                            "spec": { "replicas": 1 }, "desired_state": if stopped { "stopped" } else { "running" }, "status": if stopped { "stopped" } else { "running" },
+                            "url": format!("http://{slug}.blog.localhost:7171"), "instances": if stopped { json!([]) } else { json!([{ "status": "running", "started_at": now - 60, "restarts": 0 }]) },
+                            "sample": if stopped { Value::Null } else { json!({ "at": now, "cpu_percent": 12.5, "memory_bytes": 52_428_800, "instances": 1 }) } })
+                    };
+                    let p = path.split('?').next().unwrap_or("");
+                    match (method.as_str(), p) {
+                        ("GET", "/api/v1/services") => send(&mut c, "200 OK", "application/json", json!([svc("svc-web", "web"), svc("svc-worker", "worker")]).to_string()),
+                        ("GET", "/api/v1/system") => send(&mut c, "200 OK", "application/json", json!({ "hostname": "pa-host", "version": "0.3.0", "host_cpus": 4, "host_memory_total": 8_000_000_000u64, "host_memory_used": 4_000_000_000u64, "host_load": [1.0, 1.0, 1.0] }).to_string()),
+                        ("GET", "/api/v1/services/svc-web/logs") => send(&mut c, "200 OK", "application/json", json!([{ "ts": now * 1000, "stream": "stdout", "source": "web-1", "line": "hello from paasalong" }]).to_string()),
+                        ("GET", "/api/v1/services/svc-web/metrics") => send(&mut c, "200 OK", "application/json", json!([{ "at": now - 10, "cpu_percent": 10.0, "memory_bytes": 1000, "instances": 1 }, { "at": now, "cpu_percent": 20.0, "memory_bytes": 2000, "instances": 1 }]).to_string()),
+                        ("GET", "/api/v1/services/svc-web/logs/stream") => send(&mut c, "200 OK", "text/event-stream", format!("event: line\ndata: {}\n\n", json!({ "ts": now * 1000, "stream": "stdout", "line": "streamed line" }))),
+                        ("POST", a) if a.starts_with("/api/v1/services/") => {
+                            let mut seg = a.trim_start_matches("/api/v1/services/").split('/');
+                            let (id, act) = (seg.next().unwrap_or("").to_string(), seg.next().unwrap_or(""));
+                            let mut s = st.lock().unwrap();
+                            match act {
+                                "stop" => s.push(id),
+                                "start" | "restart" | "deploy" => s.retain(|x| *x != id),
+                                _ => return send(&mut c, "404 Not Found", "application/json", "{}".into()),
+                            }
+                            send(&mut c, "202 Accepted", "application/json", String::new())
+                        }
+                        _ => send(&mut c, "404 Not Found", "application/json", json!({ "error": "not found" }).to_string()),
+                    }
+                });
+            }
+        });
+        FakePaasalong { port, stopped, hits }
+    }
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+#[test]
+fn paasalong_machine_is_watched_proxied_and_passed_along() {
+    let base = std::env::temp_dir().join(format!("lstack-it-paasalong-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let pa = FakePaasalong::start();
+    let studio = Daemon::start(&base.join("studio"));
+    assert_eq!(studio.get("/api/paasalong").unwrap()["configured"], false);
+
+    // A wrong token is refused before anything is saved; the token is write-only.
+    let e = studio.call("PUT", "/api/paasalong", Some(json!({ "url": pa.url(), "token": "pat_wrong" }))).unwrap_err();
+    assert!(e.1.contains("rejected the token"), "{e:?}");
+    assert!(!base.join("studio/paasalong.json").exists());
+    let st = studio.call("PUT", "/api/paasalong", Some(json!({ "url": pa.url(), "token": "pat_test", "name": "Home PaaS" }))).unwrap();
+    assert_eq!((st["configured"].clone(), st["hasToken"].clone()), (json!(true), json!(true)));
+    assert!(!st.to_string().contains("pat_test"));
+    let saved = base.join("studio/paasalong.json");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&saved).unwrap().contains("pat_test"));
+    assert_eq!(studio.post("/api/paasalong/test", None).unwrap()["services"], 2);
+    // A different address never gets the saved token.
+    let e = studio.post("/api/paasalong/test", Some(json!({ "url": "http://127.0.0.1:9" }))).unwrap_err();
+    assert!(e.0 == 400 && e.1.contains("token required"), "{e:?}");
+
+    // It's listed as one more machine, its services mapped onto LStack's.
+    let pl = || studio.get("/api/machines/paasalong").unwrap();
+    wait_until("paasalong online", 20, || pl()["status"] == "online" && pl()["services"].as_array().is_some_and(|s| s.len() == 2));
+    let m = pl();
+    assert_eq!((m["displayName"].clone(), m["hostname"].clone(), m["kind"].clone()), (json!("Home PaaS"), json!("pa-host"), json!("paasalong")));
+    assert!(!studio.get("/api/machines").unwrap().to_string().contains("pat_test"));
+    let web = studio.get("/api/machines/paasalong/services/blog.web").unwrap();
+    assert_eq!((web["status"].clone(), web["health"].clone(), web["machine"].clone()), (json!("running"), json!("healthy"), json!("paasalong")));
+    assert_eq!(web["urls"][0]["url"], "http://web.blog.localhost:7171");
+    assert_eq!(web["metrics"]["cpu"], 12.5);
+    assert_eq!(studio.get("/api/machines/paasalong/services/blog.worker").unwrap()["status"], "stopped");
+    assert!(m["system"]["samples"].as_array().is_some_and(|s| !s.is_empty()));
+
+    // Logs, metrics and the log stream are proxied.
+    let lines = studio.get("/api/machines/paasalong/services/blog.web/logs?tail=20").unwrap();
+    assert_eq!(lines["lines"][0]["line"], "hello from paasalong");
+    assert_eq!(studio.get("/api/machines/paasalong/services/blog.web/metrics?range=1h").unwrap()["samples"].as_array().unwrap().len(), 2);
+    let sse = ureq::get(&format!("http://127.0.0.1:{}/api/machines/paasalong/services/blog.web/logs/stream", studio.port))
+        .set("Authorization", &format!("Bearer {}", studio.token))
+        .timeout(Duration::from_secs(10))
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert!(sse.contains("event: log") && sse.contains("streamed line"), "{sse}");
+
+    // Start/stop are passed on; the next poll shows the new state.
+    studio.post("/api/machines/paasalong/services/blog.web/stop", None).unwrap();
+    assert!(pa.stopped.lock().unwrap().contains(&"svc-web".to_string()));
+    wait_until("stop seen", 15, || studio.get("/api/machines/paasalong/services/blog.web").unwrap()["status"] == "stopped");
+    studio.post("/api/machines/paasalong/services/blog.web/start", None).unwrap();
+    wait_until("start seen", 15, || studio.get("/api/machines/paasalong/services/blog.web").unwrap()["status"] == "running");
+    assert_eq!(studio.post("/api/machines/paasalong/services/blog.web/bogus", None).unwrap_err().0, 404);
+    let (ok, out) = studio.cli(&["paasalong", "status"]);
+    assert!(ok && out.contains("online") && out.contains("Home PaaS") && !out.contains("pat_test"), "{out}");
+    let (ok, out) = studio.cli(&["ls"]);
+    assert!(ok && out.contains("paasalong") && out.contains("blog.web"), "{out}");
+
+    // Passed along to a paired Mac: listed there as studio-paasalong; control needs the control grant.
+    let lport = free_port();
+    studio.call("PUT", "/api/remote", Some(json!({ "enabled": false, "sharing": true, "bind": "127.0.0.1", "port": free_port(), "linkPort": lport, "username": "me", "password": "correct horse" }))).unwrap();
+    let addr = format!("127.0.0.1:{lport}");
+    wait_until("link listener", 10, || std::net::TcpStream::connect(&addr).is_ok());
+    let host = Daemon::start(&base.join("host"));
+    let code = studio.post("/api/remote/pair-code", None).unwrap()["code"].as_str().unwrap().to_string();
+    host.post("/api/machines", Some(json!({ "address": addr, "code": code, "name": "studio" }))).unwrap();
+    let relayed = || host.get("/api/machines/studio-paasalong").ok();
+    wait_until("relayed paasalong machine", 30, || relayed().is_some_and(|m| m["status"] == "online" && m["services"].as_array().is_some_and(|s| s.len() == 2)));
+    let m = relayed().unwrap();
+    assert_eq!((m["relayedBy"].clone(), m["allowControl"].clone()), (json!("studio"), json!(false)));
+    assert_eq!(m["services"][0]["machine"], "studio-paasalong");
+    assert_eq!(m["services"][0]["urls"][0]["blocked"], "untunneled");
+    assert!(!host.get("/api/machines").unwrap().to_string().contains("pat_test"));
+    assert_eq!(host.get("/api/machines/studio-paasalong/services/blog.web/logs?tail=5").unwrap()["lines"][0]["line"], "hello from paasalong");
+    assert_eq!(host.post("/api/machines/studio-paasalong/services/blog.web/restart", None).unwrap_err().0, 403);
+    let id = studio.get("/api/remote/peers").unwrap()[0]["id"].as_str().unwrap().to_string();
+    studio.call("PATCH", &format!("/api/remote/peers/{id}"), Some(json!({ "control": true }))).unwrap();
+    pa.hits.lock().unwrap().clear();
+    wait_until("relayed control", 30, || host.post("/api/machines/studio-paasalong/services/blog.worker/start", None).is_ok());
+    assert!(pa.hits.lock().unwrap().iter().any(|h| h == "POST /api/v1/services/svc-worker/start"));
+    // Not passed along any more: it goes away on the paired Mac.
+    studio.call("PUT", "/api/paasalong", Some(json!({ "share": false, "skipTest": true }))).unwrap();
+    wait_until("relay withdrawn", 20, || relayed().is_none());
+
+    // Disconnecting forgets the token and the machine.
+    studio.call("DELETE", "/api/paasalong", None).unwrap();
+    assert!(!saved.exists());
+    assert_eq!(studio.get("/api/machines/paasalong").unwrap_err().0, 404);
+    assert_eq!(studio.get("/api/paasalong").unwrap()["configured"], false);
+    drop(host);
+    drop(studio);
+    let _ = std::fs::remove_dir_all(&base);
+}

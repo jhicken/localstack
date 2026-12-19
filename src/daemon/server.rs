@@ -195,6 +195,8 @@ pub fn router(st: AppState) -> Router {
         .route("/api/machines/:m/services/:name/logs", get(m_logs))
         .route("/api/machines/:m/services/:name/logs/stream", get(m_log_stream))
         .route("/api/machines/:m/services/:name/metrics", get(m_metrics))
+        .route("/api/paasalong", get(paasalong_status).put(paasalong_connect).delete(paasalong_disconnect))
+        .route("/api/paasalong/test", post(paasalong_test))
         .route("/api/machines/:m/services/:name/:action", post(|st: State<AppState>, p: Path<(String, String, String)>| async move { m_action(st, p, true).await }))
         .route("/api/terminal/cmux", get(|| async { to_json(tokio::task::spawn_blocking(super::terminal::cmux_status).await.unwrap_or_default()) }))
         .route("/api/terminal/cmux/enable-password", post(cmux_enable))
@@ -382,7 +384,7 @@ pub(super) async fn log_stream(State(st): State<AppState>, Path(name): Path<Stri
 }
 
 async fn events(State(st): State<AppState>) -> Response {
-    events_stream(st, false, true, None).await
+    events_stream(st, false, true, false, None).await
 }
 
 /// Re-checked every 15 s; the stream ends once it returns false (e.g. a revoked peer token).
@@ -390,7 +392,8 @@ pub(super) type Alive = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// Service events as SSE. `redact` hides env values and ping URLs (used by the remote dashboard); `with_peers`
 /// also forwards other machines' events (never on the peer API itself, so paired machines can't loop).
-pub(super) async fn events_stream(st: AppState, redact: bool, with_peers: bool, alive: Option<Alive>) -> Response {
+/// `relay` (the peer API) forwards only this Mac's own Paasalong machine, while it's shared.
+pub(super) async fn events_stream(st: AppState, redact: bool, with_peers: bool, relay: bool, alive: Option<Alive>) -> Response {
     let clean = move |s: ServiceState| if redact { super::remote::redact(s) } else { s };
     let mut sub = st.sup.events.subscribe();
     let (tx, rx) = mpsc::channel::<String>(512);
@@ -401,16 +404,31 @@ pub(super) async fn events_stream(st: AppState, redact: bool, with_peers: bool, 
         if with_peers {
             m.push_str(&sse_msg("machines", &json!({ "local": super::peers::local_name(), "machines": peers.list() })));
         }
+        if relay && peers.paasalong.shared() {
+            if let Some(e) = peers.paasalong.entry() {
+                m.push_str(&sse_msg("peer", &json!({ "machine": super::paasalong::ID, "event": "machine", "data": e })));
+            }
+        }
         m
     };
     let _ = tx.try_send(format!(": connected\n\n{}", snapshot(&st.sup)));
     let sup = st.sup.clone();
+    let pl = st.peers.paasalong.clone();
+    let mut relayed = relay && pl.shared();
     tokio::spawn(async move {
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         ping.tick().await;
         loop {
             let msg = tokio::select! {
                 r = sub.recv() => match r {
+                    Ok(Event::Peer(p)) if relay && p.machine == super::paasalong::ID => {
+                        let was = std::mem::replace(&mut relayed, pl.shared());
+                        match (was, relayed) {
+                            (_, true) => sse_msg("peer", &json!({ "machine": p.machine, "event": p.event, "data": p.data })),
+                            (true, false) => sse_msg("peer", &json!({ "machine": p.machine, "event": "removed-machine", "data": { "name": p.machine } })),
+                            (false, false) => continue,
+                        }
+                    }
                     Ok(Event::Service(s)) => sse_msg("service", &clean(*s)),
                     Ok(Event::Removed(name)) => sse_msg("removed", &json!({ "name": name })),
                     Ok(Event::Metrics(name, m)) => sse_msg("metrics", &json!({ "name": name, "metrics": m })),
@@ -1076,7 +1094,9 @@ pub(super) async fn m_action(State(st): State<AppState>, Path((m, name, action))
     if !allowed {
         return Err(ApiErr(403, "remote control is disabled on this machine".into()));
     }
-    if !matches!(action.as_str(), "start" | "stop" | "restart") {
+    let paasalong = m == super::paasalong::ID || m.ends_with(&format!("-{}", super::paasalong::ID));
+    let allowed_action = matches!(action.as_str(), "start" | "stop" | "restart") || (paasalong && action == "deploy");
+    if !allowed_action {
         return Err(ApiErr(404, "unknown action".into()));
     }
     if is_local(&m) {
@@ -1089,6 +1109,31 @@ pub(super) async fn m_action(State(st): State<AppState>, Path((m, name, action))
     }
     let peers = st.peers.clone();
     Ok(Json(blocking(move || peers.call(&m, "POST", &format!("/services/{}/{action}", enc(&name)))).await?))
+}
+
+// ------------------------------------------------------------------ Paasalong
+
+async fn paasalong_status(State(st): State<AppState>) -> Res {
+    Ok(Json(st.peers.paasalong.status()))
+}
+
+/// `{url?, token?, name?, enabled?, share?, skipTest?}`: save (after checking it) and start watching.
+async fn paasalong_connect(State(st): State<AppState>, body: Bytes) -> Res {
+    let v = parse_body(&body)?;
+    let pl = st.peers.paasalong.clone();
+    Ok(Json(blocking(move || pl.connect(&v)).await?))
+}
+
+/// `{url?, token?}` (default: the saved ones): can LStack read the services with them?
+async fn paasalong_test(State(st): State<AppState>, body: Bytes) -> Res {
+    let v = parse_body(&body)?;
+    let pl = st.peers.paasalong.clone();
+    Ok(Json(blocking(move || pl.test(&v)).await?))
+}
+
+async fn paasalong_disconnect(State(st): State<AppState>) -> Res {
+    st.peers.paasalong.disconnect()?;
+    ok()
 }
 
 /// Relay a peer's log stream, scrubbing each line with this machine's secrets too.

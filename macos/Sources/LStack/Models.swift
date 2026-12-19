@@ -193,10 +193,21 @@ struct Machine: Codable, Identifiable, Equatable {
     var system: MachineSystem?
     /// The live link's path: kind "lan" + the address dialed.
     var via: LinkVia?
+    /// "paasalong" for a Paasalong instance (this Mac's, or one a paired Mac passes along); nil for Macs.
+    var kind: String?
+    var displayName: String?
+    /// The paired Mac that passes this Paasalong machine along.
+    var relayedBy: String?
 
     var online: Bool { status == "online" }
+    var isPaasalong: Bool { kind == "paasalong" }
+    var title: String { displayName ?? name }
     /// What the live link is going through, for tooltips.
     var linkDescription: String {
+        if isPaasalong {
+            let at = address.map { " at \($0)" } ?? ""
+            return relayedBy.map { "Paasalong\(at), passed along by \($0) over its encrypted link" } ?? "Paasalong\(at), watched over its API"
+        }
         let path = isTailscale ? "through Tailscale" : "over the local network"
         guard online, let v = via else { return "Connects directly \(path) (encrypted)" }
         return "Connected directly \(path), encrypted end to end (\(v.address))"
@@ -212,6 +223,30 @@ struct Machine: Codable, Identifiable, Equatable {
     var canControl: Bool { allowControl ?? false }
     /// Paired with an older LStack (before the encrypted link): must pair again.
     var needsRepair: Bool { status == "repair" || status == "unauthorized" }
+}
+
+/// `GET /api/paasalong`: the Paasalong connection (the token itself is never returned).
+struct PaasalongStatus: Codable, Equatable {
+    var configured: Bool
+    var url: String?
+    var name: String?
+    var displayName: String?
+    var enabled: Bool?
+    var share: Bool?
+    var hasToken: Bool?
+    var status: String?
+    var error: String?
+    var hostname: String?
+    var version: String?
+    var services: Int?
+    var running: Int?
+    var lastSeen: Double?
+}
+
+struct PaasalongTest: Decodable {
+    let services: Int
+    let hostname: String?
+    let version: String?
 }
 
 struct LinkVia: Codable, Equatable {

@@ -4,31 +4,37 @@ import SwiftUI
 /// Whole-machine CPU and memory, split into LStack services vs. everything else on the Mac.
 struct SystemCard: View {
     let info: SystemInfo
+    /// Hide the whole-machine series and show only what LStack's services use (shared with other load views).
+    @AppStorage(SystemCard.servicesOnlyKey) private var servicesOnly = false
+
+    static let servicesOnlyKey = "lstack.servicesOnly"
 
     var body: some View {
         let last = info.samples.last
         HStack(spacing: 6) {
             LoadTile(
                 title: "CPU",
-                value: Fmt.pct(last?.cpu),
+                value: servicesOnly ? Fmt.pct(last?.lsCpu) : Fmt.pct(last?.cpu),
                 detail: "\(info.cores) cores",
                 samples: info.samples,
                 total: \.cpu,
                 ours: \.lsCpu,
                 capacity: 100,
                 color: .green,
-                format: { Fmt.pct($0) }
+                format: { Fmt.pct($0) },
+                servicesOnly: $servicesOnly
             )
             LoadTile(
                 title: "Memory",
-                value: last.map { "\(Fmt.gb($0.mem)) / \(Fmt.gb(info.memTotal))" } ?? "—",
+                value: last.map { servicesOnly ? Fmt.bytes($0.lsMem) : "\(Fmt.gb($0.mem)) / \(Fmt.gb(info.memTotal))" } ?? "—",
                 detail: nil,
                 samples: info.samples,
                 total: \.mem,
                 ours: \.lsMem,
                 capacity: info.memTotal,
                 color: .blue,
-                format: { Fmt.bytes($0) }
+                format: { Fmt.bytes($0) },
+                servicesOnly: $servicesOnly
             )
         }
     }
@@ -44,9 +50,10 @@ private struct LoadTile: View {
     let capacity: Double
     let color: Color
     let format: (Double) -> String
+    @Binding var servicesOnly: Bool
 
     private var last: SystemSample? { samples.last }
-    private var load: Double { guard let last, capacity > 0 else { return 0 } ; return last[keyPath: total] / capacity }
+    private var load: Double { guard let last, capacity > 0 else { return 0 } ; return last[keyPath: servicesOnly ? ours : total] / capacity }
     private var level: Color { load >= 0.9 ? .red : load >= 0.75 ? .orange : .primary }
 
     var body: some View {
@@ -60,7 +67,18 @@ private struct LoadTile: View {
             bar.frame(height: 5)
             HStack(spacing: 8) {
                 legend(color, "Services", last.map { format($0[keyPath: ours]) } ?? "—")
-                legend(.gray, "Other", last.map { format(max($0[keyPath: total] - $0[keyPath: ours], 0)) } ?? "—")
+                if !servicesOnly {
+                    legend(.gray, "Other", last.map { format(max($0[keyPath: total] - $0[keyPath: ours], 0)) } ?? "—")
+                }
+                Spacer(minLength: 0)
+                Button {
+                    servicesOnly.toggle()
+                } label: {
+                    Image(systemName: servicesOnly ? "eye.slash" : "eye").font(.system(size: 9))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tertiary)
+                .help(servicesOnly ? "Show the whole Mac's usage again" : "Show only LStack services' usage (hide the rest of the Mac)")
             }
             .lineLimit(1)
         }
@@ -73,6 +91,11 @@ private struct LoadTile: View {
 
     /// CPU zooms to recent peaks so light load is still readable; memory is shown against total RAM.
     private var yMax: Double {
+        if servicesOnly {
+            // Scaled to the services' own peaks, so their usage is readable without the rest of the Mac.
+            let peak = samples.map { $0[keyPath: ours] }.max() ?? 0
+            return title == "CPU" ? min(max(peak * 1.25, 1), 100) : max(peak * 1.25, 64 * 1_048_576)
+        }
         guard title == "CPU" else { return max(capacity, 1) }
         let peak = samples.map { $0[keyPath: total] }.max() ?? 0
         return min(max(peak * 1.25, 10), 100)
@@ -81,16 +104,25 @@ private struct LoadTile: View {
     private var chart: some View {
         Chart {
             ForEach(samples, id: \.ts) { s in
-                AreaMark(x: .value("Time", s.date), y: .value("All", s[keyPath: total]), series: .value("Series", "All"))
-                    .interpolationMethod(.monotone)
-                    .foregroundStyle(Color.gray.opacity(0.25))
+                if !servicesOnly {
+                    AreaMark(x: .value("Time", s.date), y: .value("All", s[keyPath: total]), series: .value("Series", "All"))
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(Color.gray.opacity(0.25))
+                }
                 AreaMark(x: .value("Time", s.date), y: .value("LStack", s[keyPath: ours]), series: .value("Series", "LStack"))
                     .interpolationMethod(.monotone)
                     .foregroundStyle(color.opacity(0.45))
-                LineMark(x: .value("Time", s.date), y: .value("All", s[keyPath: total]), series: .value("Series", "AllLine"))
-                    .interpolationMethod(.monotone)
-                    .foregroundStyle(Color.gray.opacity(0.8))
-                    .lineStyle(StrokeStyle(lineWidth: 1, lineCap: .round))
+                if servicesOnly {
+                    LineMark(x: .value("Time", s.date), y: .value("LStack", s[keyPath: ours]), series: .value("Series", "LStackLine"))
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(color)
+                        .lineStyle(StrokeStyle(lineWidth: 1, lineCap: .round))
+                } else {
+                    LineMark(x: .value("Time", s.date), y: .value("All", s[keyPath: total]), series: .value("Series", "AllLine"))
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(Color.gray.opacity(0.8))
+                        .lineStyle(StrokeStyle(lineWidth: 1, lineCap: .round))
+                }
             }
         }
         .chartXAxis(.hidden)
@@ -103,8 +135,8 @@ private struct LoadTile: View {
     private var bar: some View {
         GeometryReader { g in
             let w = g.size.width
-            let t = min(max((last?[keyPath: total] ?? 0) / max(capacity, 1), 0), 1)
-            let o = min(max((last?[keyPath: ours] ?? 0) / max(capacity, 1), 0), t)
+            let t = servicesOnly ? 0 : min(max((last?[keyPath: total] ?? 0) / max(capacity, 1), 0), 1)
+            let o = min(max((last?[keyPath: ours] ?? 0) / max(capacity, 1), 0), servicesOnly ? 1 : t)
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.08))
                 Capsule().fill(Color.gray.opacity(0.6)).frame(width: w * t)

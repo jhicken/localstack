@@ -1491,6 +1491,11 @@ pub(super) fn peer_router(app: AppState, remote: Arc<Remote>, peer_id: String, m
         .route("/peer/api/system", get(|State(rs): State<RState>| async move { Json(rs.app.sup.system()) }))
         .route("/peer/api/processes", get(|State(rs): State<RState>| async move { Json(json!({ "processes": *rs.app.sup.processes() })) }))
         .route("/peer/api/events", get(peer_events))
+        .route("/peer/api/paasalong/services/:name", get(peer_pl_service))
+        .route("/peer/api/paasalong/services/:name/logs", get(peer_pl_logs))
+        .route("/peer/api/paasalong/services/:name/logs/stream", get(peer_pl_log_stream))
+        .route("/peer/api/paasalong/services/:name/metrics", get(peer_pl_metrics))
+        .route("/peer/api/paasalong/services/:name/:action", post(peer_pl_action))
         .route("/peer/api/secrets/offer", post(peer_secrets_offer))
         .route("/peer/api/secrets/pull", post(peer_secrets_pull))
         .route("/peer/api/secrets/needs", post(peer_secrets_needs))
@@ -1833,11 +1838,61 @@ async fn metrics(State(rs): State<RState>, p: Path<String>, q: Q) -> Response {
 async fn events(State(rs): State<RState>) -> Response {
     let remote = rs.remote.clone();
     let gen = rs.gen;
-    server::events_stream(rs.app, true, true, Some(Box::new(move || remote.generation() == gen))).await
+    server::events_stream(rs.app, true, true, false, Some(Box::new(move || remote.generation() == gen))).await
 }
 async fn peer_events(State(rs): State<RState>) -> Response {
     let Some(mux) = rs.peer.as_ref().map(|p| p.mux.clone()) else { return ApiErr::new(403, "not a link").into_response() };
-    server::events_stream(rs.app, true, false, Some(Box::new(move || !mux.is_closed()))).await
+    server::events_stream(rs.app, true, false, true, Some(Box::new(move || !mux.is_closed()))).await
+}
+
+/// This Mac's Paasalong machine, for a paired Mac (only while it's passed along).
+fn paasalong_shared(rs: &RState) -> Result<(), ApiErr> {
+    if rs.app.peers.paasalong.shared() {
+        Ok(())
+    } else {
+        Err(ApiErr::new(404, format!("{} doesn't pass a Paasalong instance along", hostname())))
+    }
+}
+
+async fn peer_pl_service(State(rs): State<RState>, Path(name): Path<String>) -> Response {
+    if let Err(e) = paasalong_shared(&rs) {
+        return e.into_response();
+    }
+    server::m_service(State(rs.app), Path((super::paasalong::ID.into(), name))).await.into_response()
+}
+
+async fn peer_pl_logs(State(rs): State<RState>, Path(name): Path<String>, q: Q) -> Response {
+    if let Err(e) = paasalong_shared(&rs) {
+        return e.into_response();
+    }
+    server::m_logs(State(rs.app), Path((super::paasalong::ID.into(), name)), q).await.into_response()
+}
+
+async fn peer_pl_log_stream(State(rs): State<RState>, Path(name): Path<String>, q: Q) -> Response {
+    if let Err(e) = paasalong_shared(&rs) {
+        return e.into_response();
+    }
+    server::m_log_stream(State(rs.app), Path((super::paasalong::ID.into(), name)), q).await.into_response()
+}
+
+async fn peer_pl_metrics(State(rs): State<RState>, Path(name): Path<String>, q: Q) -> Response {
+    if let Err(e) = paasalong_shared(&rs) {
+        return e.into_response();
+    }
+    server::m_metrics(State(rs.app), Path((super::paasalong::ID.into(), name)), q).await.into_response()
+}
+
+/// Start/stop/restart/deploy a Paasalong service from a paired Mac: needs its `control` grant here.
+async fn peer_pl_action(State(rs): State<RState>, Path((name, action)): Path<(String, String)>) -> Response {
+    if let Err(e) = paasalong_shared(&rs) {
+        return e.into_response();
+    }
+    let Some((peer, grants)) = link_grants(&rs) else { return ApiErr::new(403, "not paired").into_response() };
+    if !grants.control {
+        return ApiErr::new(403, format!("{} doesn't let this Mac start or stop services (give it the control permission there)", hostname())).into_response();
+    }
+    rs.remote.audit(json!({ "event": "control", "peer": peer, "service": format!("{name}@{}", super::paasalong::ID), "action": action }));
+    server::m_action(State(rs.app), Path((super::paasalong::ID.into(), name, action)), true).await.into_response()
 }
 
 /// Start/stop/restart from a paired Mac: needs its `control` grant.

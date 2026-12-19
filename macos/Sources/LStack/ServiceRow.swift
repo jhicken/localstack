@@ -309,6 +309,14 @@ struct ServiceRow: View {
                 if !canControl {
                     Label("\(service.machine ?? "That Mac") is read-only (turn on “Allow control” there).", systemImage: "lock")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
+                } else if service.type == "paasalong" {
+                    Button {
+                        store.perform(service, "deploy")
+                    } label: {
+                        Label("Deploy", systemImage: "arrow.up.circle")
+                    }
+                    .controlSize(.small)
+                    .help("Ask Paasalong to deploy this service again (needs a token with the write scope)")
                 }
             } else {
                 localActions

@@ -43,8 +43,8 @@ struct PopoverView: View {
                             }
                             ForEach(store.machines) { m in
                                 machineGroup(m.name,
-                                             header: MachineHeader(name: m.name, status: m.status,
-                                                                   detail: m.online ? (m.canControl ? nil : "view only") : (m.status == "repair" ? "pair again in Settings" : (m.error ?? m.status)),
+                                             header: MachineHeader(name: m.title, status: m.status,
+                                                                   detail: m.online ? (m.canControl ? (m.isPaasalong ? "Paasalong" : nil) : "view only") : (m.status == "repair" ? "pair again in Settings" : (m.error ?? m.status)),
                                                                    help: m.linkDescription, services: m.services,
                                                                    system: m.online ? m.system : nil, busy: (m.processes ?? []).count),
                                              system: m.online ? m.system : nil, processes: m.processes ?? []) {
@@ -247,7 +247,8 @@ struct PopoverView: View {
             let all = store.allServices
             let r = all.filter(\.isRunning).count
             let online = store.machines.filter(\.online).count + 1
-            return "\(r)/\(all.count) running · \(online)/\(store.machines.count + 1) Macs online"
+            let macs = store.machines.contains(where: \.isPaasalong) ? "machines" : "Macs"
+            return "\(r)/\(all.count) running · \(online)/\(store.machines.count + 1) \(macs) online"
         }
         let r = store.running.count
         let f = store.failedCount
@@ -553,6 +554,7 @@ struct MachineDetails: View {
 /// Another Mac's whole-machine load, styled like a service row: values plus CPU / memory sparklines.
 struct MachineLoadRow: View {
     let system: MachineSystem
+    @AppStorage(SystemCard.servicesOnlyKey) private var servicesOnly = false
 
     private var samples: [SystemSample] { Array((system.samples ?? []).suffix(120)) }
     private var last: SystemSample? { samples.last }
@@ -565,17 +567,22 @@ struct MachineLoadRow: View {
         HStack(spacing: 10) {
             Image(systemName: "desktopcomputer").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Load").font(.system(size: 12, weight: .medium))
+                Text(servicesOnly ? "Services" : "Load").font(.system(size: 12, weight: .medium))
                 Text(meta).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 6)
-            metric("CPU", Fmt.pct(last?.cpu), \.cpu, .green, max: nil)
-            metric("MEM", memPct.map { Fmt.pct($0) } ?? Fmt.bytes(last?.mem), \.mem, .blue, max: system.memTotal)
+            if servicesOnly {
+                metric("CPU", Fmt.pct(last?.lsCpu), \.lsCpu, .green, max: nil)
+                metric("MEM", Fmt.bytes(last?.lsMem), \.lsMem, .blue, max: nil)
+            } else {
+                metric("CPU", Fmt.pct(last?.cpu), \.cpu, .green, max: nil)
+                metric("MEM", memPct.map { Fmt.pct($0) } ?? Fmt.bytes(last?.mem), \.mem, .blue, max: system.memTotal)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
-        .help("Whole-machine load. CPU is % of all cores; memory is in use vs. total RAM.")
+        .help(servicesOnly ? "What LStack services use on that machine (whole-machine load hidden — toggle with the eye on this Mac's load card). CPU is % of all cores." : "Whole-machine load. CPU is % of all cores; memory is in use vs. total RAM.")
     }
 
     private var meta: String {

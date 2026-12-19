@@ -5,6 +5,7 @@
 //! (`forwards.rs`) to the services it lets us tunnel to.
 use super::forwards::{self, Forwards};
 use super::link::{self, Mux};
+use super::paasalong::{self, Paasalong};
 use super::server::ApiErr;
 use super::supervisor::{Event, Sup};
 use crate::paths::{self, now_ms};
@@ -129,6 +130,20 @@ struct PeerState {
     via: Option<(&'static str, String)>,
     /// Set to end the current wait or link and connect again right away.
     kick: Arc<AtomicBool>,
+    /// The Paasalong instance it passes along (shown here as `<name>-paasalong`).
+    relay: Option<Relay>,
+}
+
+/// A paired Mac's Paasalong machine, as it reported it.
+struct Relay {
+    machine: Value,
+    services: BTreeMap<String, ServiceState>,
+    system: Value,
+}
+
+/// Name of the Paasalong machine `peer` passes along.
+pub fn relay_name(peer: &str) -> String {
+    format!("{peer}-{}", paasalong::ID)
 }
 
 pub struct Peers {
@@ -136,6 +151,7 @@ pub struct Peers {
     sup: Arc<Sup>,
     rt: Handle,
     pub forwards: Arc<Forwards>,
+    pub paasalong: Arc<Paasalong>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -261,7 +277,8 @@ type Failure = (u16, String);
 impl Peers {
     pub fn new(sup: Arc<Sup>, rt: Handle) -> Arc<Self> {
         let forwards = Forwards::new(rt.clone());
-        let p = Arc::new(Peers { inner: Mutex::new(BTreeMap::new()), sup, rt, forwards });
+        let paasalong = Paasalong::new(sup.clone());
+        let p = Arc::new(Peers { inner: Mutex::new(BTreeMap::new()), sup, rt, forwards, paasalong });
         for cfg in load() {
             p.attach(cfg);
         }
@@ -294,6 +311,7 @@ impl Peers {
                 mux: None,
                 via: None,
                 kick: kick.clone(),
+                relay: None,
             },
         );
         let me = self.clone();
@@ -312,9 +330,12 @@ impl Peers {
             if status != "online" {
                 p.services.values_mut().for_each(|s| s.metrics = None);
             }
-            summary(p)
+            (summary(p), relay_full(p, false))
         };
-        self.emit(name, "machine", summary);
+        self.emit(name, "machine", summary.0);
+        if let Some(r) = summary.1 {
+            self.emit(&relay_name(name), "machine", r);
+        }
     }
 
     fn cfg(&self, name: &str) -> Option<PeerCfg> {
@@ -424,12 +445,17 @@ impl Peers {
                 (0, format!("can't reach {addr}: {e}"))
             }
         })?;
-        if let Some(p) = self.inner.lock().unwrap().get_mut(name) {
+        let had_relay = if let Some(p) = self.inner.lock().unwrap().get_mut(name) {
             p.mux = Some(mux.clone());
             p.via = Some((via, dialed));
+            // It sends its Paasalong machine again (if it still passes it along) with its events.
+            p.relay.take().is_some()
         } else {
             mux.shutdown();
             return Ok(());
+        };
+        if had_relay {
+            self.emit(&relay_name(name), "removed-machine", json!({ "name": relay_name(name) }));
         }
         let info = self.request(&mux, "GET", "/info", None)?;
         self.learn(name, &info);
@@ -556,7 +582,112 @@ impl Peers {
         }
     }
 
+    /// A `peer` event from a paired Mac: its Paasalong machine changed.
+    fn ingest_relay(&self, name: &str, data: Value) {
+        if data["machine"].as_str() != Some(paasalong::ID) {
+            return;
+        }
+        let rname = relay_name(name);
+        let tag = |s: &mut ServiceState| {
+            s.machine = Some(rname.clone());
+            for u in &mut s.urls {
+                u.via = None;
+                // Paasalong URLs on loopback only work on the Mac running it.
+                let h = url_host(&u.url);
+                u.blocked = (u.local_only || h.ends_with(".localhost") || matches!(h, "localhost" | "127.0.0.1" | "[::1]")).then(|| "untunneled".to_string());
+            }
+        };
+        let ev = data["event"].as_str().unwrap_or("");
+        let d = &data["data"];
+        let out: Vec<(&str, Value)> = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(p) = g.get_mut(name) else { return };
+            if ev == "removed-machine" {
+                return if p.relay.take().is_some() {
+                    drop(g);
+                    self.emit(&rname, "removed-machine", json!({ "name": rname }));
+                };
+            }
+            let r = p.relay.get_or_insert_with(|| Relay { machine: json!({}), services: BTreeMap::new(), system: Value::Null });
+            let parse = |v: &Value| serde_json::from_value::<Vec<ServiceState>>(v.clone()).unwrap_or_default();
+            let mut out = vec![];
+            match ev {
+                "machine" => {
+                    if d["services"].is_array() {
+                        r.services = parse(&d["services"]).into_iter().map(|mut s| {
+                            tag(&mut s);
+                            (s.name.clone(), s)
+                        }).collect();
+                    }
+                    if d["system"].is_object() {
+                        r.system = d["system"].clone();
+                    }
+                    r.machine = d.clone();
+                    let full = d["services"].is_array();
+                    out.push(("machine", relay_full(p, false).unwrap_or_default()));
+                    if full {
+                        out.push(("snapshot", relay_snapshot(p)));
+                    }
+                }
+                "snapshot" => {
+                    r.services = parse(&d["services"]).into_iter().map(|mut s| {
+                            tag(&mut s);
+                            (s.name.clone(), s)
+                        }).collect();
+                    out.push(("snapshot", relay_snapshot(p)));
+                }
+                "service" => {
+                    if let Ok(mut s) = serde_json::from_value::<ServiceState>(d.clone()) {
+                        tag(&mut s);
+                        out.push(("service", json!(s)));
+                        r.services.insert(s.name.clone(), s);
+                    }
+                }
+                "removed" => {
+                    if let Some(n) = d["name"].as_str() {
+                        r.services.remove(n);
+                    }
+                    out.push(("removed", d.clone()));
+                }
+                "metrics" => {
+                    if let (Some(n), Ok(m)) = (d["name"].as_str(), serde_json::from_value(d["metrics"].clone())) {
+                        if let Some(s) = r.services.get_mut(n) {
+                            s.metrics = Some(m);
+                        }
+                    }
+                    out.push(("metrics", d.clone()));
+                }
+                "system" => {
+                    if let Some(arr) = r.system.get_mut("samples").and_then(Value::as_array_mut) {
+                        arr.push(d.clone());
+                        if arr.len() > 120 {
+                            arr.drain(..arr.len() - 120);
+                        }
+                    }
+                    out.push(("system", d.clone()));
+                }
+                _ => {}
+            }
+            out
+        };
+        for (e, d) in out {
+            self.emit(&rname, e, d);
+        }
+    }
+
+    /// The peer behind a relayed Paasalong machine name.
+    fn relay_peer(&self, name: &str) -> Option<String> {
+        let peer = name.strip_suffix(paasalong::ID)?.strip_suffix('-')?;
+        self.inner.lock().unwrap().get(peer).is_some_and(|p| p.relay.is_some()).then(|| peer.to_string())
+    }
+
     fn ingest(&self, name: &str, host: &str, event: &str, data: Value) {
+        if event == "peer" {
+            if let Some(p) = self.inner.lock().unwrap().get_mut(name) {
+                p.last_seen = Some(now_ms());
+            }
+            return self.ingest_relay(name, data);
+        }
         let tag = |mut s: ServiceState| {
             s.machine = Some(name.to_string());
             s.urls.iter_mut().for_each(|u| u.via = None);
@@ -660,10 +791,23 @@ impl Peers {
 
     /// Every peer with its cached services, processes and system info.
     pub fn list(&self) -> Vec<Value> {
-        self.inner.lock().unwrap().values().map(full).collect()
+        let mut v: Vec<Value> = vec![];
+        for p in self.inner.lock().unwrap().values() {
+            v.push(full(p));
+            v.extend(relay_full(p, true));
+        }
+        v.extend(self.paasalong.entry());
+        v.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        v
     }
 
     pub fn get(&self, name: &str) -> Result<Value, ApiErr> {
+        if name == paasalong::ID {
+            return self.paasalong.entry().ok_or_else(|| ApiErr::new(404, "Paasalong isn't connected (lstack paasalong connect)"));
+        }
+        if let Some(peer) = self.relay_peer(name) {
+            return self.inner.lock().unwrap().get(&peer).and_then(|p| relay_full(p, true)).ok_or_else(|| ApiErr::new(404, format!("no machine named {name:?}")));
+        }
         self.inner.lock().unwrap().get(name).map(full).ok_or_else(|| ApiErr::new(404, format!("no machine named {name:?}")))
     }
 
@@ -689,7 +833,7 @@ impl Peers {
         }
         let base = name.clone();
         let mut i = 2;
-        while self.inner.lock().unwrap().contains_key(&name) || name == local_name() {
+        while self.inner.lock().unwrap().contains_key(&name) || name == local_name() || name == paasalong::ID || name.ends_with(&format!("-{}", paasalong::ID)) {
             name = format!("{base}-{i}");
             i += 1;
         }
@@ -708,6 +852,9 @@ impl Peers {
     /// Unpair `name` on purpose: tell it so it forgets this Mac too — now over the link, or (when it's
     /// offline) the next time it can be reached.
     pub fn unpair(&self, name: &str) -> Result<(), ApiErr> {
+        if name == paasalong::ID {
+            return self.paasalong.disconnect();
+        }
         let (cfg, mux) = {
             let mut g = self.inner.lock().unwrap();
             let p = g.get_mut(name).ok_or_else(|| ApiErr::new(404, format!("no machine named {name:?}")))?;
@@ -764,6 +911,12 @@ impl Peers {
     }
 
     pub fn remove(&self, name: &str) -> Result<(), ApiErr> {
+        if name == paasalong::ID {
+            return self.paasalong.disconnect();
+        }
+        if let Some(peer) = self.relay_peer(name) {
+            return Err(ApiErr::new(400, format!("{name} is passed along by {peer}: turn it off there, or unpair {peer}")));
+        }
         let p = self.inner.lock().unwrap().remove(name).ok_or_else(|| ApiErr::new(404, format!("no machine named {name:?}")))?;
         p.stop.store(true, Ordering::Relaxed);
         if let Some(m) = &p.mux {
@@ -773,6 +926,9 @@ impl Peers {
         let all: Vec<PeerCfg> = load().into_iter().filter(|c| c.name != name).collect();
         save(&all).map_err(|e| ApiErr::new(500, format!("cannot save peers.json: {e}")))?;
         self.emit(name, "removed-machine", json!({ "name": name }));
+        if p.relay.is_some() {
+            self.emit(&relay_name(name), "removed-machine", json!({ "name": relay_name(name) }));
+        }
         Ok(())
     }
 
@@ -780,7 +936,10 @@ impl Peers {
         if !valid_name(to) {
             return Err(ApiErr::new(400, "machine names may use letters, digits, - _ and ."));
         }
-        if self.inner.lock().unwrap().contains_key(to) || to == local_name() {
+        if name == paasalong::ID || self.relay_peer(name).is_some() {
+            return Err(ApiErr::new(400, "Paasalong machines can't be renamed (set a display name with lstack paasalong connect --name)"));
+        }
+        if self.inner.lock().unwrap().contains_key(to) || to == local_name() || to == paasalong::ID || to.ends_with(&format!("-{}", paasalong::ID)) {
             return Err(ApiErr::new(409, format!("{to:?} is already used")));
         }
         let mut cfg = self.cfg(name).ok_or_else(|| ApiErr::new(404, format!("no machine named {name:?}")))?;
@@ -832,6 +991,12 @@ impl Peers {
 
     /// Proxy a JSON request to a peer (blocking).
     pub fn call(&self, name: &str, method: &str, path: &str) -> Result<Value, ApiErr> {
+        if name == paasalong::ID {
+            return self.paasalong.call(method, path);
+        }
+        if let Some(peer) = self.relay_peer(name) {
+            return self.relay_call(&peer, method, path);
+        }
         let (mux, host) = self.live(name)?;
         let body = (method != "GET").then(|| json!({}));
         let mut v = self.request(&mux, method, path, body.as_ref()).map_err(|(c, m)| ApiErr::new(if c == 0 { 502 } else { c }, format!("{name}: {m}")))?;
@@ -855,6 +1020,9 @@ impl Peers {
 
     /// JSON request with a body to a peer's API (blocking). Nothing is scrubbed or rewritten.
     pub fn call_json(&self, name: &str, method: &str, path: &str, body: &Value) -> Result<Value, ApiErr> {
+        if name == paasalong::ID || self.relay_peer(name).is_some() {
+            return Err(ApiErr::new(400, "Paasalong has no LStack settings to change"));
+        }
         let (mux, _) = self.live(name)?;
         self.request(&mux, method, path, Some(body)).map_err(|(c, m)| ApiErr::new(if c == 0 { 502 } else { c }, format!("{name}: {m}")))
     }
@@ -904,7 +1072,14 @@ impl Peers {
 
     /// Open a proxied SSE stream (blocking); the reader yields raw SSE bytes.
     pub fn stream(&self, name: &str, path: &str) -> Result<Box<dyn Read + Send>, ApiErr> {
-        let (mux, _) = self.live(name)?;
+        if name == paasalong::ID {
+            return self.paasalong.stream(path);
+        }
+        let (name, path) = match self.relay_peer(name) {
+            Some(peer) => (peer, format!("/{}{path}", paasalong::ID)),
+            None => (name.to_string(), path.to_string()),
+        };
+        let (mux, _) = self.live(&name)?;
         let (code, rd) = link::http(&mux, &self.rt, "GET", &format!("/peer/api{path}"), None).map_err(|e| ApiErr::new(502, format!("{name}: {e}")))?;
         if code >= 400 {
             return Err(ApiErr::new(code, format!("{name}: HTTP {code}")));
@@ -912,7 +1087,32 @@ impl Peers {
         Ok(Box::new(rd))
     }
 
+    /// A request for the Paasalong machine `peer` passes along, sent over its link.
+    fn relay_call(&self, peer: &str, method: &str, path: &str) -> Result<Value, ApiErr> {
+        let (mux, _) = self.live(peer)?;
+        let body = (method != "GET").then(|| json!({}));
+        let rname = relay_name(peer);
+        let mut v = self.request(&mux, method, &format!("/{}{path}", paasalong::ID), body.as_ref()).map_err(|(c, m)| ApiErr::new(if c == 0 { 502 } else { c }, format!("{rname}: {m}")))?;
+        if let Some(lines) = v.get_mut("lines").and_then(Value::as_array_mut) {
+            for l in lines {
+                if let Some(s) = l["line"].as_str() {
+                    l["line"] = json!(crate::scrub::scrub(s));
+                }
+            }
+        }
+        if v.get("status").is_some() && v.get("config").is_some() {
+            if let Some(s) = v["name"].as_str().and_then(|n| self.inner.lock().unwrap().get(peer)?.relay.as_ref()?.services.get(n).cloned()) {
+                let mut fresh: ServiceState = serde_json::from_value(v.clone()).unwrap_or(s.clone());
+                fresh.machine = Some(rname);
+                fresh.urls = s.urls;
+                v = json!(fresh);
+            }
+        }
+        Ok(v)
+    }
+
     pub fn shutdown(&self) {
+        self.paasalong.shutdown();
         for p in self.inner.lock().unwrap().values() {
             p.stop.store(true, Ordering::Relaxed);
             if let Some(m) = &p.mux {
@@ -941,6 +1141,43 @@ fn summary(p: &PeerState) -> Value {
         "addrs": p.cfg.lan_addrs(),
         "via": p.via.as_ref().filter(|_| p.mux.as_ref().is_some_and(|m| !m.is_closed())).map(|(v, a)| json!({ "kind": v, "address": a })),
     })
+}
+
+/// The Paasalong machine `p` passes along, as listed here (`with_services`: services and load too).
+fn relay_full(p: &PeerState, with_services: bool) -> Option<Value> {
+    let r = p.relay.as_ref()?;
+    let m = &r.machine;
+    let online = p.status == "online" && p.mux.as_ref().is_some_and(|x| !x.is_closed());
+    let control = p.info["grants"]["control"].as_bool().unwrap_or(false) && m["allowControl"].as_bool().unwrap_or(true);
+    let shown = m["displayName"].as_str().unwrap_or("Paasalong");
+    let mut v = json!({
+        "name": relay_name(&p.cfg.name),
+        "kind": paasalong::ID,
+        "displayName": format!("{shown} (via {})", p.cfg.name),
+        "relayedBy": p.cfg.name,
+        "local": false,
+        "url": m["url"],
+        "address": m["address"],
+        "status": if online { m["status"].clone() } else { json!("offline") },
+        "error": if online { m["error"].clone() } else { json!(format!("{} is {}", p.cfg.name, p.status)) },
+        "hostname": m["hostname"],
+        "version": m["version"],
+        "grants": { "control": control, "tunnel": "none" },
+        "allowControl": control,
+        "lastSeen": m["lastSeen"],
+    });
+    if with_services {
+        v["services"] = json!(r.services.values().collect::<Vec<_>>());
+        v["configErrors"] = json!([]);
+        v["processes"] = json!([]);
+        v["system"] = if r.system.is_object() { r.system.clone() } else { json!({ "samples": [] }) };
+    }
+    Some(v)
+}
+
+fn relay_snapshot(p: &PeerState) -> Value {
+    let services: Vec<&ServiceState> = p.relay.as_ref().map(|r| r.services.values().collect()).unwrap_or_default();
+    json!({ "services": services, "configErrors": [] })
 }
 
 fn full(p: &PeerState) -> Value {

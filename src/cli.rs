@@ -117,6 +117,13 @@ fn help() -> String {
   lstack machine reconnect       redial machines that are offline now
 
 {}
+  lstack paasalong connect [--url http://127.0.0.1:7171] [--token pat_…|-] [--name <label>] [--no-share]
+                                 watch a Paasalong instance (token from --token, stdin or $LSTACK_PAASALONG_TOKEN;
+                                 create it there: paasalong tokens create lstack --scope read, or write to control)
+  lstack paasalong status|test|disconnect   its services show up as the paasalong machine (name@paasalong)
+  lstack paasalong share on|off  pass it along to paired Macs (their control grant still applies)
+
+{}
   lstack heartbeat key                           healthchecks.io project ping key (stored encrypted)
   lstack heartbeat set api [--slug api | --url https://hc-ping.com/<uuid>] [--interval 60]
   lstack heartbeat machine <slug|url>            ping while this Mac + LStack are up
@@ -136,6 +143,7 @@ fn help() -> String {
         c::bold("Add options"),
         c::bold("Remote access"),
         c::bold("Other machines"),
+        c::bold("Paasalong"),
         c::bold("Heartbeats (healthchecks.io)"),
         c::bold("Examples"),
     )
@@ -176,6 +184,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         "secret" | "secrets" => crate::cli_more::cmd_secret(&rest),
         "env" => crate::cli_more::cmd_env(&rest),
         "machine" | "machines" => crate::cli_more::cmd_machine(&rest),
+        "paasalong" | "pa" => crate::cli_more::cmd_paasalong(&rest),
         "forwards" | "forward" | "tunnels" => crate::cli_more::cmd_forwards(&rest),
         "ps" | "processes" => crate::cli_more::cmd_ps(&rest),
         "heartbeat" | "heartbeats" | "hc" => crate::cli_more::cmd_heartbeat(&rest),

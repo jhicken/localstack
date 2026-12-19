@@ -3,13 +3,14 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 enum SettingsTab: CaseIterable {
-    case general, secrets, machines, security, monitoring
+    case general, secrets, machines, paasalong, security, monitoring
 
     var title: String {
         switch self {
         case .general: return "General"
         case .secrets: return "Secrets"
         case .machines: return "Machines"
+        case .paasalong: return "Paasalong"
         case .security: return "Security"
         case .monitoring: return "Monitoring"
         }
@@ -35,6 +36,143 @@ private struct ErrorText: View {
                 .font(.system(size: 11)).foregroundStyle(.red)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+        }
+    }
+}
+
+// MARK: - Paasalong
+
+/// A Paasalong instance (self-hosted PaaS) watched like another machine: its services show up grouped under it.
+struct PaasalongSettings: View {
+    @Environment(AppStore.self) private var store
+    @State private var url = ""
+    @State private var token = ""
+    @State private var name = ""
+    @State private var share = true
+    @State private var busy = false
+    @State private var error: String?
+    @State private var note: String?
+    @State private var loaded = false
+
+    private var st: PaasalongStatus? { store.paasalong }
+    private var connected: Bool { st?.configured ?? false }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsCard {
+                SetupRow(icon: "cloud.fill", tint: .mint, title: "Paasalong",
+                         detail: "Watch a Paasalong instance: its services show up under their own machine in the menu, the CLI (`name@paasalong`) and the web dashboard, with logs, metrics and start/stop. Create a token there with `paasalong tokens create lstack --scope read` (add `write` to start, stop and deploy from here).") {
+                    EmptyView()
+                }
+                Divider().padding(.leading, 52)
+                form.padding(.leading, 52).padding(.trailing, 12).padding(.vertical, 10)
+                if connected {
+                    Divider().padding(.leading, 52)
+                    statusView.padding(.leading, 52).padding(.trailing, 12).padding(.vertical, 10)
+                }
+            }
+            let relayed = store.machines.filter { $0.isPaasalong && $0.relayedBy != nil }
+            if !relayed.isEmpty {
+                SettingsCard {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("From paired Macs").font(.system(size: 10, weight: .semibold)).textCase(.uppercase).foregroundStyle(.secondary)
+                        ForEach(relayed) { m in
+                            HStack(spacing: 6) {
+                                StatusDot(status: m.online ? "running" : "stopped")
+                                Text(m.title).font(.system(size: 12))
+                                Text(m.canControl ? "can control" : "view only").font(.system(size: 10)).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            if let note { Label(note, systemImage: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(.green) }
+            ErrorText(text: error)
+        }
+        .task {
+            await store.refreshPaasalong()
+            sync()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                await store.refreshPaasalong()
+            }
+        }
+    }
+
+    private func sync() {
+        url = st?.url ?? "http://127.0.0.1:7171"
+        name = st?.name ?? ""
+        share = st?.share ?? true
+        loaded = true
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("URL").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
+                TextField("http://127.0.0.1:7171", text: $url).textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced))
+            }
+            HStack(spacing: 6) {
+                Text("Token").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
+                SecureField(st?.hasToken == true ? "saved — enter a new one to replace it" : "pat_…", text: $token).textFieldStyle(.roundedBorder)
+            }
+            HStack(spacing: 6) {
+                Text("Name").font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 44, alignment: .leading)
+                TextField(st?.hostname.map { "Paasalong · \($0)" } ?? "Paasalong (optional)", text: $name).textFieldStyle(.roundedBorder)
+            }
+            Toggle("Pass it along to paired Macs (starting and stopping still needs their control permission)", isOn: $share)
+                .font(.system(size: 11)).toggleStyle(.checkbox)
+            HStack(spacing: 8) {
+                Button("Test") { run(reset: false) { try await store.testPaasalong(url: url, token: token) } }
+                Button(connected ? "Save" : "Connect") { run { try await store.connectPaasalong(url: url, token: token, name: name, share: share) } }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(token.isEmpty && st?.hasToken != true)
+                if connected {
+                    Button("Disconnect", role: .destructive) { run { try await store.disconnectPaasalong() } }
+                }
+                if busy { ProgressView().controlSize(.small) }
+            }
+            .controlSize(.small)
+            .disabled(busy)
+            Text("The token is stored only on this Mac (paasalong.json, readable by you alone). LStack never shows it again or sends it to other Macs.")
+                .font(.system(size: 10)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var statusView: some View {
+        let s = st?.status ?? "connecting"
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                StatusDot(status: s == "online" ? "running" : s == "connecting" ? "starting" : "errored")
+                Text(st?.displayName ?? "Paasalong").font(.system(size: 12, weight: .semibold))
+                Text(s).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if s == "online" {
+                Text("\(st?.running ?? 0) of \(st?.services ?? 0) services running\(st?.version.map { " · Paasalong \($0)" } ?? "")")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if let e = st?.error { Text(e).font(.system(size: 11)).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+
+    /// Runs an action; a returned string is shown as a success note. `reset` reloads the saved
+    /// settings afterwards (Test keeps what was typed so it can be saved next).
+    private func run(reset: Bool = true, _ f: @escaping () async throws -> String?) {
+        busy = true
+        error = nil
+        note = nil
+        Task {
+            do {
+                note = try await f()
+                if reset {
+                    token = ""
+                    sync()
+                }
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
         }
     }
 }
@@ -393,9 +531,11 @@ struct MachinesSettings: View {
                     .padding(.leading, 52).padding(.trailing, 12).padding(.vertical, 10)
                 }
             }
-            if !store.machines.isEmpty {
+            // Paasalong machines are set up in their own tab.
+            let macs = store.machines.filter { !$0.isPaasalong }
+            if !macs.isEmpty {
                 SettingsCard {
-                    ForEach(Array(store.machines.enumerated()), id: \.element.id) { i, m in
+                    ForEach(Array(macs.enumerated()), id: \.element.id) { i, m in
                         if i > 0 { Divider().padding(.leading, 12) }
                         machineRow(m)
                         pushedGroup(incoming.filter { $0.machine == m.name })
